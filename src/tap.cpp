@@ -32,6 +32,7 @@
 // ---------------------------------------------------------------- utils
 
 static HMODULE g_module;
+static thread_local unsigned long long t_treeRevision = 0;
 static std::wstring g_dir;  // folder holding the DLL, tweaks.conf, logs
 
 static std::wstring Narrow2Wide(const std::string& s) {
@@ -670,9 +671,12 @@ static bool PointerAtTop(DWORD uiThread, bool shown) {
         DWORD pid = 0;
         DWORD tid = GetWindowThreadProcessId(root, &pid);
         if (pid == GetCurrentProcessId()) {
+            // Only Dia's own windows have a top edge. A context menu (or any other popup) opens with its top
+            // at the pointer, so measuring from it would reveal the toolbar on every right-click (#38). Over a
+            // popup, keep things as they are: a menu opened from the shown toolbar doesn't hide it.
             wchar_t cls[64];
             if (!GetClassNameW(root, cls, ARRAYSIZE(cls)) || wcscmp(cls, L"WinUIDesktopWin32WindowClass") != 0)
-                return shown;  // a Dia popup is not the window's reveal edge
+                return shown;
         }
         if (pid != GetCurrentProcessId() || tid != uiThread) root = nullptr;
     }
@@ -681,6 +685,9 @@ static bool PointerAtTop(DWORD uiThread, bool shown) {
         if (!shown || !g_topRoot || !IsWindow(g_topRoot)) return false;
         root = g_topRoot, past = true;
     }
+    // A button held (dragging the window, a tab, a selection): never starts showing the toolbar, or
+    // moving the window by its top would bring it down. (Already shown, it stays while you're on it.)
+    if (!shown && (GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON) & 0x8000)) return false;
     POINT origin{0, 0};
     ClientToScreen(root, &origin);
     UINT dpi = GetDpiForWindow(root);
@@ -936,6 +943,7 @@ public:
         std::lock_guard<std::recursive_mutex> lk(g_mx);
         EnsureTimerOnThisThread();
         if (mt == Add) {
+            ++t_treeRevision;
             Node& n = g_nodes[el.Handle];
             n.parent = rel.Parent;
             n.childIndex = rel.ChildIndex;
@@ -953,6 +961,7 @@ public:
             EvaluateSubtree(el.Handle);
             if (!name.empty()) Ui_ElementAdded(name);
         } else {
+            ++t_treeRevision;
             auto it = g_nodes.find(el.Handle);
             if (it != g_nodes.end()) {
                 auto p = g_nodes.find(it->second.parent);
@@ -1162,6 +1171,8 @@ void Engine_LeaveSafeMode() {
     Log("safe mode off");
     ApplyConfigNow();
 }
+
+unsigned long long Engine_TreeRevision() { return t_treeRevision; }
 
 void Engine_ForEachNode(const std::function<void(const NodeRef&)>& fn) {
     std::lock_guard<std::recursive_mutex> lk(g_mx);

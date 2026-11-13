@@ -13,6 +13,8 @@ int main() {
         {L"//www.example.com/path", L"example.com"},
         {L"http://localhost:3000/path", L"localhost:3000"},
         {L"localhost:3000/path", L"localhost:3000"},
+        {L"localhost/path?query=1", L"localhost"},
+        {L"google.com/?zx=123", L"google.com"},
         {L"https://[::1]:3000/path", L"[::1]:3000"},
         {L"https://user:pass@example.com/path", L"example.com"},
         {L"chrome://extensions/", L"extensions"},
@@ -28,5 +30,5 @@ int main() {
             return 1;
         }
     }
-    std::puts("16 address display cases passed");
+    std::printf("%zu address display cases passed\n", sizeof(cases) / sizeof(cases[0]));
 }

@@ -383,6 +383,18 @@ static void RunProbe() {
             o << "chat button: " << (Tidy_PressChatButton() ? "pressed" : "not found") << "\n";
             continue;
         }
+        if (nm.rfind(L"PRESS:", 0) == 0) {  // presses the on-screen button with that name (for testing)
+            extern bool Ui_PressShownButton(const std::wstring& name);
+            o << N(nm) << ": " << (Ui_PressShownButton(nm.substr(6)) ? "pressed" : "not found") << "\n";
+            continue;
+        }
+        if (nm.rfind(L"MENUITEM:", 0) == 0) {  // clicks the open menu's item with that text (for testing)
+            extern bool Ui_ClickMenuItem(const std::wstring& text);
+            std::wstring text = nm.substr(9);  // (probe names split at spaces: write them as _)
+            std::replace(text.begin(), text.end(), L'_', L' ');
+            o << N(nm) << ": " << (Ui_ClickMenuItem(text) ? "clicked" : "not found") << "\n";
+            continue;
+        }
         if (nm == L"FOCUS") {  // which element has keyboard focus, and its ancestors
             for (auto h : FindNodes(L"SidebarBorder")) {
                 auto any = Obj<mux::FrameworkElement>(h);
@@ -2406,6 +2418,8 @@ static void UpdateSquareCorners() {
 // (Windows) (the toolbar stays; just the site, centered in it).
 static bool ArcSidebarOn() { return Engine_TweakOn(L"arcUrlBar") && Engine_TweakValue(L"arcUrlBar") != L"windows"; }
 static bool ArcWindowsOn() { return Engine_TweakOn(L"arcUrlBar") && Engine_TweakValue(L"arcUrlBar") == L"windows"; }
+// Bookmark in ⋯ menu: the ☆ button is hidden and the site menu (⋯) gets a Bookmark item (UpdateBookmarkInMenu).
+static bool BookmarkInMenuOn() { return Engine_TweakOn(L"bookmarkInMenu"); }
 
 // --- Always show address field: the field's background and its buttons, not just on hover.
 struct FieldState {
@@ -4005,6 +4019,12 @@ static bool PressButton(const muxc::Button& b, const char* what) {
 }
 
 bool Tidy_PressChatButton() { return PressButton(DiaChatButton(), "Chat"); }  // (also `diatweaks probe CHATBUTTON`)
+// `diatweaks probe PRESS:<name>`: the first button of that name that's on screen.
+bool Ui_PressShownButton(const std::wstring& name) {
+    for (auto h : FindNodes(name))
+        if (auto b = Obj<muxc::Button>(h); b && ShownOnScreen(b)) return PressButton(b, "probe");
+    return false;
+}
 
 // Dia's chat panel host (in the window the broom is in: the one on screen).
 static mux::FrameworkElement ChatPanelHost() {
@@ -7792,6 +7812,9 @@ struct ArcWinBar {
     std::vector<std::pair<winrt::weak_ref<mux::FrameworkElement>, muxm::Transform>> moved;
     muxc::StackPanel spaced{nullptr};
     muxc::Border siteGap{nullptr};
+    // Copy link moved ahead of ☆ in `spaced`, so it sits before the site: (the button, its index in Dia's order)
+    winrt::weak_ref<mux::UIElement> reordered;
+    uint32_t reorderedFrom = 0;
     SavedProp nativeSpacing, stackColumn, stackSpan, stackAlignment, stackMargin;
     bool hover = false;
     // Dia's field (AssistantBarHost) clipped to the centered group, so only the group takes the pointer
@@ -7807,10 +7830,28 @@ struct ArcWinBar {
 };
 static thread_local std::map<InstanceHandle, ArcWinBar> t_arcWin;
 
+// Bookmark in ⋯ menu: while Dia's bookmark editor is open, the hidden ☆ it's anchored to stays shown (no
+// width, see-through): the editor closes as soon as its anchor is collapsed. (EndBookmarkPress puts it back.)
+struct BookmarkPress {
+    winrt::weak_ref<mux::FrameworkElement> star;
+    SavedProp minW, maxW, op, hit;
+    ULONGLONG since = 0;
+};
+static thread_local BookmarkPress t_bookmarkPress;
+static bool BookmarkPressing(const mux::FrameworkElement& fe) {
+    auto s = t_bookmarkPress.star.get();
+    return fe && s && s == fe;
+}
+
 
 static void RestoreArcWinSpacing(ArcWinBar& b) {
     uint32_t index;
     if (b.spaced && b.siteGap && b.spaced.Children().IndexOf(b.siteGap, index)) b.spaced.Children().RemoveAt(index);
+    // Dia's own order back (Copy link after ☆)
+    if (auto moved = b.reordered.get(); moved && b.spaced && b.spaced.Children().IndexOf(moved, index) &&
+                                        index != b.reorderedFrom && b.reorderedFrom < b.spaced.Children().Size())
+        b.spaced.Children().Move(index, b.reorderedFrom);
+    b.reordered = nullptr;
     PutBack(b.nativeSpacing);
     PutBack(b.stackColumn);
     PutBack(b.stackSpan);
@@ -7927,9 +7968,12 @@ static void LayoutArcWin(ArcWinBar& b) {
     auto host = source ? FindByName(source, L"AssistantBarHost") : nullptr;
     auto bookmark = host ? FindByName(host, L"BookmarkButton") : nullptr;
     auto siteMenu = host ? FindByName(host, L"SiteMenuButton") : nullptr;
+    auto copyLink = host ? FindByName(host, L"CopyLinkButton") : nullptr;
     // Dia hides the site menu on chat pages, but leaves the bookmark button visible. Centered exposes
     // that button permanently, so follow the site menu and restore Dia's binding when a site returns.
-    bool hideBookmark = bookmark && siteMenu && siteMenu.Visibility() != mux::Visibility::Visible;
+    // Bookmark in ⋯ menu hides it too (here, not in UpdateBookmarkInMenu: one owner for its Visibility).
+    bool hideBookmark = bookmark && ((siteMenu && siteMenu.Visibility() != mux::Visibility::Visible) ||
+                                     (BookmarkInMenuOn() && !BookmarkPressing(bookmark)));
     if (b.hiddenBookmark.dp && (b.hiddenBookmark.el.get() != bookmark || !hideBookmark)) {
         PutBack(b.hiddenBookmark);
         b.hiddenBookmark = {};
@@ -8010,8 +8054,10 @@ static void LayoutArcWin(ArcWinBar& b) {
         fieldL = (std::max)(fieldL, (double)left.TransformToVisual(bar).TransformPoint({0, 0}).X + left.ActualWidth());
     if (auto right = FindByName(bar, L"diatweaksArcWinRight"); right && right.ActualWidth() > 0)
         fieldR = (std::min)(fieldR, (double)right.TransformToVisual(bar).TransformPoint({0, 0}).X);
+    // Copy link goes before the site, the rest (☆, ⋯) after it: [⧉] site [☆] [⋯].
+    bool hasLeft = copyLink && std::find(buttons.begin(), buttons.end(), copyLink) != buttons.end();
     for (auto& button : buttons)
-        (button == bookmark ? leftW : rightW) += button.ActualWidth() + gap;
+        (hasLeft && button == copyLink ? leftW : rightW) += button.ActualWidth() + gap;
 
     label.Measure({std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()});
     auto lm = label.Margin();  // (DesiredSize includes it)
@@ -8022,13 +8068,16 @@ static void LayoutArcWin(ArcWinBar& b) {
     // its own middle is off to the left.)
     double maxGroup = fieldR - fieldL - 8;
     double room = (std::max)(0.0, maxGroup - leftW - rightW - 2 * pad);
-    double w = (std::min)(textW, room);
+    // Whole pixels: a fractional site width (57.06 px) let the pill and the room the buttons leave for it
+    // round to different pixels, 1 px off on one side.
+    double w = textW <= room ? std::ceil(textW) : std::floor(room);
     double group = leftW + w + 2 * pad + rightW;
     double mid = barW / 2;
     if (auto page = b.group.get(); page && page.ActualWidth() > 0)
         mid = page.TransformToVisual(bar).TransformPoint({0, 0}).X + page.ActualWidth() / 2;
     double x = mid - group / 2;
     if (x < fieldL + 4 || x + group > fieldR - 4) x = fieldL + (fieldR - fieldL - group) / 2;
+    x = std::round(x);
     if (std::abs(label.MaxWidth() - room) > 0.5) label.MaxWidth(room);
 
     double siteX = x + leftW;
@@ -8053,14 +8102,26 @@ static void LayoutArcWin(ArcWinBar& b) {
             b.siteGap.IsHitTestVisible(false);
         }
         if (b.spaced) {
+            auto kids = b.spaced.Children();
             uint32_t first, current;
-            bool present = b.spaced.Children().IndexOf(b.siteGap, current);
-            bool firstIsBookmark = buttons[0] == bookmark;
-            if (b.spaced.Children().IndexOf(buttons[0], first) &&
-                (!present || (firstIsBookmark ? current != first + 1 : current + 1 != first))) {
-                if (present) b.spaced.Children().RemoveAt(current);
-                if (b.spaced.Children().IndexOf(buttons[0], first))
-                    b.spaced.Children().InsertAt(first + (firstIsBookmark ? 1 : 0), b.siteGap);
+            // Dia's order is ☆, (Personalize), Copy link, ⋯: Copy link is moved to the front for real (a
+            // transform would look right, but Dia's own button actions use the layout positions).
+            if (hasLeft) {
+                uint32_t copyAt = 0;
+                if (kids.IndexOf(copyLink, copyAt) && copyAt > 0) {
+                    if (kids.IndexOf(b.siteGap, current)) kids.RemoveAt(current);
+                    kids.IndexOf(copyLink, copyAt);
+                    if (!b.reordered.get()) b.reordered = winrt::make_weak<mux::UIElement>(copyLink), b.reorderedFrom = copyAt;
+                    kids.Move(copyAt, 0);
+                }
+            }
+            // The site's gap: right after Copy link, or (without it) before the first button.
+            auto anchor = hasLeft ? copyLink : buttons[0];
+            bool present = kids.IndexOf(b.siteGap, current);
+            if (kids.IndexOf(anchor, first) &&
+                (!present || (hasLeft ? current != first + 1 : current + 1 != first))) {
+                if (present) kids.RemoveAt(current);
+                if (kids.IndexOf(anchor, first)) kids.InsertAt(first + (hasLeft ? 1 : 0), b.siteGap);
             }
             if (b.spaced.Spacing() != gap) b.spaced.Spacing(gap);
             if (b.siteGap.Width() != w + 2 * pad) b.siteGap.Width(w + 2 * pad);
@@ -8074,7 +8135,11 @@ static void LayoutArcWin(ArcWinBar& b) {
                     b.spaced.HorizontalAlignment(mux::HorizontalAlignment::Left);
                 double parentX = parent.TransformToVisual(bar).TransformPoint({0, 0}).X;
                 auto margin = b.spaced.Margin();
-                double left = (std::max)(0.0, x - parentX);
+                // The stack lands a little right of its margin (2 px: Dia's grid pads it), which put the
+                // buttons 2 px off the site pill: measured from the last layout and taken off.
+                double inner = b.spaced.TransformToVisual(bar).TransformPoint({0, 0}).X - parentX - margin.Left;
+                inner = std::abs(inner) <= 8 ? std::round(inner) : 0;  // (0: not laid out yet)
+                double left = (std::max)(0.0, x - parentX - inner);
                 if (std::abs(margin.Left - left) > 0.5 || margin.Right != 0)
                     b.spaced.Margin({left, margin.Top, 0, margin.Bottom});
                 bool tracked = false;
@@ -11170,6 +11235,212 @@ static void HookAddressClicks() {
     }
 }
 
+// ---- Bookmark in ⋯ menu: Dia's ☆ button is hidden and its site menu (⋯, a MenuFlyout Dia fills in code)
+// gets a first item that does what ☆ does: pressing the hidden ☆ opens Dia's own bookmark editor. The
+// item copies ☆'s label and glyph each time the menu opens (they change once the page is bookmarked).
+static thread_local std::vector<SavedProp> t_bookmarkHidden;  // ☆ buttons hidden here (not Centered's)
+static thread_local std::vector<winrt::weak_ref<muxc::Button>> t_siteMenuHooked;
+static thread_local std::vector<winrt::weak_ref<muxc::MenuFlyout>> t_siteFlyoutHooked;
+static thread_local winrt::weak_ref<muxc::Button> t_bookmarkToPress;  // picked in the menu, pressed once it closes
+
+// The ☆ next to a site menu button (both sit in Dia's UrlBarTrailingStack).
+static muxc::Button BookmarkBeside(const mux::FrameworkElement& siteMenu) {
+    if (auto stack = muxm::VisualTreeHelper::GetParent(siteMenu).try_as<mux::FrameworkElement>())
+        return FindByName(stack, L"BookmarkButton").try_as<muxc::Button>();
+    return nullptr;
+}
+
+// The editor has closed: ☆ back to hidden (by LayoutArcWin in Centered, else UpdateBookmarkInMenu).
+static void EndBookmarkPress() {
+    auto& p = t_bookmarkPress;
+    if (!p.star) return;
+    for (auto* s : {&p.minW, &p.maxW, &p.op, &p.hit}) PutBack(*s);
+    p = {};
+    LayoutArcWinSafe([](const ArcWinBar&) { return true; });
+}
+
+// Presses the hidden ☆ so Dia opens its bookmark editor. ☆ is shown for that (no width, see-through, not
+// clickable), as the editor's anchor, until the editor closes (UpdateBookmarkInMenu watches for that).
+static void PressPendingBookmark() {
+    auto bookmark = t_bookmarkToPress.get();
+    t_bookmarkToPress = nullptr;
+    if (!bookmark) return;
+    if (auto q = bookmark.DispatcherQueue())
+        q.TryEnqueue(winrt::Microsoft::UI::Dispatching::DispatcherQueuePriority::Low, [weak = winrt::make_weak(bookmark)] {
+            auto b = weak.get();
+            if (!b) return;
+            EndBookmarkPress();
+            auto& p = t_bookmarkPress;
+            p.star = winrt::make_weak<mux::FrameworkElement>(b);
+            p.minW = SaveProp(b, mux::FrameworkElement::MinWidthProperty());
+            p.maxW = SaveProp(b, mux::FrameworkElement::MaxWidthProperty());
+            p.op = SaveProp(b, mux::UIElement::OpacityProperty());
+            p.hit = SaveProp(b, mux::UIElement::IsHitTestVisibleProperty());
+            p.since = GetTickCount64();
+            b.MinWidth(0), b.MaxWidth(0), b.Opacity(0), b.IsHitTestVisible(false);
+            LayoutArcWinSafe([](const ArcWinBar&) { return true; });  // Centered gives ☆ its binding back
+            if (b.Visibility() != mux::Visibility::Visible) b.Visibility(mux::Visibility::Visible);
+            b.UpdateLayout();
+            try {
+                winrt::Microsoft::UI::Xaml::Automation::Peers::ButtonAutomationPeer(b).Invoke();
+                Log("bookmark in menu: ☆ pressed");
+            } catch (winrt::hresult_error const& e) {
+                Log("bookmark in menu: ☆ press failed 0x%08lx", (unsigned long)e.code());
+                EndBookmarkPress();
+            }
+        });
+}
+
+// Dia's bookmark editor (a Flyout) still open for this window?
+static bool FlyoutOpen(const mux::FrameworkElement& any) {
+    if (!any || !any.XamlRoot()) return false;
+    for (auto popup : muxm::VisualTreeHelper::GetOpenPopupsForXamlRoot(any.XamlRoot()))
+        if (popup.Child().try_as<muxc::FlyoutPresenter>()) return true;
+    return false;
+}
+
+// Puts our item (and a separator under it) at the top of the menu's items, or takes it out when the
+// option is off. `items` is the MenuFlyout's Items (or, failing that, its presenter's).
+template <class Items>
+static void FillSiteMenu(Items items, const muxc::Button& siteMenu) {
+    for (int32_t i = (int32_t)items.Size() - 1; i >= 0; i--)
+        if (auto fe = items.GetAt(i).template try_as<mux::FrameworkElement>();
+            fe && (fe.Name() == L"diatweaksBookmarkItem" || fe.Name() == L"diatweaksBookmarkSep"))
+            items.RemoveAt(i);
+    if (!BookmarkInMenuOn()) return;
+    auto bookmark = BookmarkBeside(siteMenu);
+    if (!bookmark) return;
+    namespace ap = winrt::Microsoft::UI::Xaml::Automation;
+    muxc::FontIcon icon;
+    icon.FontFamily(muxm::FontFamily(L"Segoe Fluent Icons"));
+    icon.Glyph(L"\xE734");
+    if (auto star = FindByName(bookmark, L"BookmarkButtonIcon").try_as<muxc::FontIcon>()) icon.Glyph(star.Glyph());
+    // Dia's label stays "Bookmark this page" once it's bookmarked; its glyph turns filled (E735).
+    std::wstring text = ap::AutomationProperties::GetName(bookmark).c_str();
+    if (icon.Glyph() == L"\xE735") text = L"Edit bookmark";
+    else if (text.empty()) text = L"Bookmark this page";
+    muxc::MenuFlyoutItem item;
+    item.Name(L"diatweaksBookmarkItem");
+    item.Text(text);
+    item.Icon(icon);
+    item.Click([weak = winrt::make_weak(bookmark)](auto&&, auto&&) { t_bookmarkToPress = weak; });
+    muxc::MenuFlyoutSeparator sep;
+    sep.Name(L"diatweaksBookmarkSep");
+    items.InsertAt(0, sep);
+    items.InsertAt(0, item);
+}
+
+// Dia's ⋯ menu: its own MenuFlyout when the button carries one; else the menu that's open after a click.
+static void HookSiteMenu(const muxc::Button& siteMenu) {
+    muxc::MenuFlyout flyout = siteMenu.Flyout().try_as<muxc::MenuFlyout>();
+    if (!flyout) flyout = muxc::Primitives::FlyoutBase::GetAttachedFlyout(siteMenu).try_as<muxc::MenuFlyout>();
+    if (flyout) {
+        if (std::any_of(t_siteFlyoutHooked.begin(), t_siteFlyoutHooked.end(), [&](auto& w) { return w.get() == flyout; }))
+            return;
+        t_siteFlyoutHooked.push_back(winrt::make_weak(flyout));
+        Log("bookmark in menu: hooked the site menu's MenuFlyout");
+        flyout.Opened([weakBtn = winrt::make_weak(siteMenu)](wf::IInspectable const& s, auto&&) {
+            auto f = s.try_as<muxc::MenuFlyout>();
+            auto b = weakBtn.get();
+            if (f && b) try { FillSiteMenu(f.Items(), b); } catch (...) {}
+        });
+        flyout.Closed([](auto&&, auto&&) { PressPendingBookmark(); });
+        return;
+    }
+    // No flyout on the button: Dia builds and shows the menu in its click handler (which ran before ours).
+    Log("bookmark in menu: site menu has no flyout property; using the open menu");
+    siteMenu.Click([](wf::IInspectable const& s, auto&&) {
+        auto b = s.try_as<muxc::Button>();
+        if (!b || !b.XamlRoot()) return;
+        auto fill = [weak = winrt::make_weak(b)] {
+            auto b = weak.get();
+            if (!b || !b.XamlRoot()) return;
+            for (auto popup : muxm::VisualTreeHelper::GetOpenPopupsForXamlRoot(b.XamlRoot())) {
+                auto presenter = popup.Child().try_as<muxc::MenuFlyoutPresenter>();
+                if (!presenter) continue;
+                try {
+                    if (auto src = presenter.ItemsSource().try_as<wf::Collections::IVector<muxc::MenuFlyoutItemBase>>())
+                        FillSiteMenu(src, b);
+                    else
+                        FillSiteMenu(presenter.Items(), b);
+                } catch (...) {
+                }
+                // The press waits for the menu to go (pressing ☆ while it closes would dismiss the editor too).
+                popup.Closed([](auto&&, auto&&) { PressPendingBookmark(); });
+            }
+        };
+        if (auto q = b.DispatcherQueue()) q.TryEnqueue(winrt::Microsoft::UI::Dispatching::DispatcherQueuePriority::High, fill);
+    });
+}
+
+static void UpdateBookmarkInMenu() {
+    bool on = BookmarkInMenuOn();
+    if (auto star = t_bookmarkPress.star.get()) {
+        // (the editor opens a moment after the press)
+        if (!on || (GetTickCount64() - t_bookmarkPress.since > 800 && !FlyoutOpen(star))) EndBookmarkPress();
+    } else if (t_bookmarkPress.star) {
+        t_bookmarkPress = {};
+    }
+    // ☆ buttons Centered lays out are hidden there (LayoutArcWin); the rest here.
+    std::vector<mux::FrameworkElement> centered;
+    if (ArcWindowsOn())
+        for (auto& [h, b] : t_arcWin)
+            if (auto source = b.st.source.get())
+                if (auto host = FindByName(source, L"AssistantBarHost"))
+                    if (auto star = FindByName(host, L"BookmarkButton")) centered.push_back(star);
+    auto isCentered = [&](const mux::FrameworkElement& fe) {
+        return std::find(centered.begin(), centered.end(), fe) != centered.end();
+    };
+    for (auto it = t_bookmarkHidden.begin(); it != t_bookmarkHidden.end();) {
+        auto el = it->el.get();
+        if (!el || !on || isCentered(el)) {
+            PutBack(*it);
+            it = t_bookmarkHidden.erase(it);
+        } else {
+            if (!BookmarkPressing(el) && el.Visibility() != mux::Visibility::Collapsed) el.Visibility(mux::Visibility::Collapsed);
+            ++it;
+        }
+    }
+    if (!on) return;
+    for (auto h : FindNodes(L"BookmarkButton")) {
+        auto star = Obj<mux::FrameworkElement>(h);
+        if (!star || isCentered(star)) continue;
+        if (std::any_of(t_bookmarkHidden.begin(), t_bookmarkHidden.end(), [&](auto& s) { return s.el.get() == star; }))
+            continue;
+        t_bookmarkHidden.push_back(SaveProp(star, mux::UIElement::VisibilityProperty()));
+        star.Visibility(mux::Visibility::Collapsed);
+    }
+    t_siteMenuHooked.erase(std::remove_if(t_siteMenuHooked.begin(), t_siteMenuHooked.end(), [](auto& w) { return !w.get(); }),
+                           t_siteMenuHooked.end());
+    for (auto h : FindNodes(L"SiteMenuButton")) {
+        auto b = Obj<muxc::Button>(h);
+        if (!b || std::any_of(t_siteMenuHooked.begin(), t_siteMenuHooked.end(), [&](auto& w) { return w.get() == b; }))
+            continue;
+        t_siteMenuHooked.push_back(winrt::make_weak(b));
+        try {
+            HookSiteMenu(b);
+        } catch (...) {
+        }
+    }
+}
+
+// `diatweaks probe MENUITEM:<text>`: clicks the open menu's item with that text (for testing).
+bool Ui_ClickMenuItem(const std::wstring& text) {
+    for (auto h : FindNodes(L"SidebarBorder")) {
+        auto any = Obj<mux::FrameworkElement>(h);
+        if (!any || !any.XamlRoot()) continue;
+        for (auto popup : muxm::VisualTreeHelper::GetOpenPopupsForXamlRoot(any.XamlRoot()))
+            if (auto presenter = popup.Child().try_as<muxc::MenuFlyoutPresenter>())
+                for (auto const& o : presenter.Items())
+                    if (auto item = o.try_as<muxc::MenuFlyoutItem>(); item && std::wstring(item.Text()) == text) {
+                        winrt::Microsoft::UI::Xaml::Automation::Peers::MenuFlyoutItemAutomationPeer(item).Invoke();
+                        return true;
+                    }
+        break;
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------- tick
 
 // ---- Chat button: no box behind it at rest in the title bar (Toolbar in the title bar, the Arc URL bar),
@@ -11401,6 +11672,7 @@ bool Ui_Tick() {
             UpdateSquareCorners();
             UpdateChatButtonHover();
             UpdateLoadingClip();
+            UpdateBookmarkInMenu();
         }
         stage = "downloads";
         UpdateDownloadsPopup();

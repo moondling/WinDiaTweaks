@@ -26,6 +26,7 @@ At the top of **Patches**, **Preset** sets everything at once:
 | **Page** | |
 | Edge-to-edge web content | Removes the gap between pages and the window edge |
 | Square corners by the sidebar | Pages meet the sidebar and window edges with straight corners |
+| Hide link address ✨ | Hides the address Dia shows at the bottom left while the pointer is over a link |
 | **Toolbar** | |
 | Hide toolbar (reveal on hover) | Hides the toolbar; it slides back in while the pointer is at the top of the window, and stays a moment after the pointer leaves. In a window, the top edge lets the pointer through to the toolbar instead of resizing, until it has rested there 1.5 s |
 | Show toolbar with the sidebar | With the toolbar hidden, shows it while the sidebar is open |
@@ -46,7 +47,7 @@ At the top of **Patches**, **Preset** sets everything at once:
 | **Sidebar & tab bar** | |
 | Hide pinned tab border | Removes the colored border around the selected pinned tab |
 | Hide tab hover card ✨ | Stops the card with the page title, site and buttons from popping up when you hover a tab or pinned tab |
-| Profile emoji | Shows an emoji for this profile at the top of the sidebar |
+| Profile Emojis | An emoji for each profile in place of its dot in the profile switcher, and at the top of the sidebar. Choose them in Settings › Profiles, when creating a profile, or by right-clicking a profile's dot |
 | Don't pop up downloads | Stops the downloads list from opening by itself for each download |
 | Translucent sidebar | Lets the page show through the sidebar when it floats over the page |
 | **Tidy Tabs** | |
@@ -195,7 +196,11 @@ Loading an add-on into another app is something antivirus software watches for. 
 <details>
 <summary><strong>What if Dia keeps crashing?</strong></summary>
 
-WinDiaTweaks watches for that: after two launches in a row where Dia closes almost immediately, the next launch skips the tweaks (safe mode). Once things are sorted, re-enable them from the button at the top of **Settings → Patches**.
+WinDiaTweaks watches for that: after two launches in a row where Dia closes almost immediately, or two sessions in a row that end in a crash (however long Dia ran first), the next launch skips the tweaks (safe mode). Once things are sorted, re-enable them from the button at the top of **Settings → Patches**.
+
+When Dia crashes with the tweaks loaded, WinDiaTweaks writes what it saw to `crash.log` in its folder (`bin` for an installed release): Swift's `Fatal error` message, the crashing stack and which tweaks were on. Dia's own crash reporter (`swift-backtrace.exe`) often dies before it can show anything, so please attach `crash.log` and `tap.log` to the issue (the [bug report form](https://github.com/zioder/WinDiaTweaks/issues/new?template=bug_report.md) lists what to include).
+
+After Dia updates, if you build WinDiaTweaks yourself, delete `gen` and `winmd` and run `build.cmd` again, so it's built against the WinUI that ships with the new Dia.
 
 </details>
 

@@ -748,12 +748,12 @@ static void ApplyPreset(const std::wstring& preset) {
     // floats, no tab hover cards, an acrylic window, Peek, and media controls at the bottom of the sidebar.
     static const std::set<std::wstring> arc = {L"edgeToEdge",     L"squareCorners",       L"hideToolbar",
                                                L"arcUrlBar",      L"floatingNewTab",      L"hideTabSearchButton",
-                                               L"hideChatButton", L"hideTabHoverCard",    L"windowMaterial",
+                                               L"chatButton",     L"hideTabHoverCard",    L"windowMaterial",
                                                L"peek",           L"tidyTabs", L"mediaControls", L"arcPinnedTabs"};
     // Arc (Windows): the same, but like Arc for Windows the toolbar stays, up in the title bar in the sidebar's
     // color (Toolbar in the title bar), with the site centered in it (the Centered address bar).
     static const std::set<std::wstring> arcWindows = {L"edgeToEdge",       L"squareCorners",    L"arcUrlBar",        L"titleBar",
-                                                      L"floatingNewTab",   L"hideTabSearchButton", L"hideChatButton",
+                                                      L"floatingNewTab",   L"hideTabSearchButton", L"chatButton",
                                                       L"hideTabHoverCard", L"windowMaterial",   L"peek",
                                                       L"tidyTabs",         L"mediaControls",    L"arcPinnedTabs"};
     bool isArc = preset == L"arc", isArcWindows = preset == L"arcWindows";
@@ -761,7 +761,7 @@ static void ApplyPreset(const std::wstring& preset) {
     for (auto& t : Engine_Tweaks())
         if (t.key != L"preset" && t.key != L"checkForUpdates" && t.key != L"normalLaunch" && !t.noSwitch)  // settings, not patches
             states.push_back({t.key, (isArc && arc.count(t.key) > 0) || (isArcWindows && arcWindows.count(t.key) > 0)});
-    if (isArc || isArcWindows) values.push_back({L"windowMaterial", L"acrylic"});
+    if (isArc || isArcWindows) values.push_back({L"windowMaterial", L"acrylic"}), values.push_back({L"chatButton", L"none"});
     if (isArc) values.push_back({L"arcUrlBar", L"sidebar"});
     if (isArcWindows) values.push_back({L"arcUrlBar", L"windows"});
     Engine_SetMany(states, values);
@@ -11190,17 +11190,34 @@ static void ShowChatBox(const muxc::Button& b) {
             }
 }
 
+// Chat button set to Icon: Dia's chat icon shape sits 1 px under the middle of its button, below the
+// toolbar's other icons, so it's lifted.
+static void LiftChatIcon(const muxc::Button& b, bool lift) {
+    if (auto icon = FindByName(b, L"ChatButtonIcon")) {
+        float want = lift ? -1.0f : 0.0f;
+        if (icon.Translation().y != want) icon.Translation({0, want, 0});
+    }
+}
+
 static void UpdateChatButtonHover() {
-    bool on = (TitleBarOn() || Engine_TweakOn(L"arcUrlBar")) && !Engine_TweakOn(L"hideChatButton");
+    bool chatOn = Engine_TweakOn(L"chatButton");
+    std::wstring chat = chatOn ? Engine_TweakValue(L"chatButton") : L"";
+    bool iconOnly = chat == L"icon";
+    bool on = (TitleBarOn() || Engine_TweakOn(L"arcUrlBar") || iconOnly) && chat != L"none";
     t_chatHover.erase(std::remove_if(t_chatHover.begin(), t_chatHover.end(),
                                      [](const ChatHover& c) { return !c.button.get() || !c.border.get(); }),
                       t_chatHover.end());
     if (!on) {
-        for (auto& c : t_chatHover)
+        for (auto& c : t_chatHover) {
             if (auto border = c.border.get()) border.Opacity(1);
+            if (auto b = c.button.get()) LiftChatIcon(b, false);
+        }
         t_chatHover.clear();  // (the pointer handlers stay; they do nothing for a button not listed here)
         return;
     }
+    if (!iconOnly)
+        for (auto& c : t_chatHover)
+            if (auto b = c.button.get()) LiftChatIcon(b, false);
     static thread_local std::vector<winrt::weak_ref<muxc::Button>> hooked;
     hooked.erase(std::remove_if(hooked.begin(), hooked.end(), [](auto& w) { return !w.get(); }), hooked.end());
     for (auto h : FindNodes(L"ChatButton")) {
@@ -11211,11 +11228,13 @@ static void UpdateChatButtonHover() {
             if (c.button.get() == b) known = true;
         if (known) {
             ShowChatBox(b);  // re-synced every pass: a button moved or hidden under the pointer gets no PointerExited
+            if (iconOnly) LiftChatIcon(b, true);
             continue;
         }
         auto border = FindByName(b, L"BackgroundBorder");
         if (!border) continue;  // its template isn't built yet
         t_chatHover.push_back({winrt::make_weak(b), winrt::make_weak<mux::UIElement>(border)});
+        if (iconOnly) LiftChatIcon(b, true);
         if (std::none_of(hooked.begin(), hooked.end(), [&](auto& w) { return w.get() == b; })) {
             hooked.push_back(winrt::make_weak(b));
             auto update = mux::Input::PointerEventHandler([](wf::IInspectable const& s, mux::Input::PointerRoutedEventArgs const&) {
@@ -11226,6 +11245,52 @@ static void UpdateChatButtonHover() {
                 b.AddHandler(ev, winrt::box_value(update), true);
         }
         border.Opacity(b.IsPointerOver() ? 1.0 : 0.0);
+    }
+}
+
+// ---- Page loading animation set to Simplified: keeps Dia's thin loading line at the bottom of the address
+// field and clips away the glow above it, without changing its progress, timing or visibility.
+struct LoadingClipState {
+    winrt::weak_ref<mux::FrameworkElement> element;
+    muxm::RectangleGeometry saved{nullptr};
+    muxm::RectangleGeometry clip{nullptr};
+    winrt::event_token sizeToken{};
+};
+static thread_local std::vector<LoadingClipState> t_loadingClips;
+
+static void SizeLoadingClip(const mux::FrameworkElement& element, const muxm::RectangleGeometry& clip) {
+    double height = (std::max)(0.0, element.ActualHeight());
+    double line = (std::min)(2.0, height);
+    clip.Rect({0, (float)(height - line), (float)(std::max)(0.0, element.ActualWidth()), (float)line});
+}
+
+static void UpdateLoadingClip() {
+    if (!Engine_TweakOn(L"loadingAnimation") || Engine_TweakValue(L"loadingAnimation") != L"simplified") {
+        for (auto& state : t_loadingClips)
+            if (auto element = state.element.get()) {
+                element.SizeChanged(state.sizeToken);
+                if (element.Clip() == state.clip) element.Clip(state.saved);
+            }
+        t_loadingClips.clear();
+        return;
+    }
+    t_loadingClips.erase(std::remove_if(t_loadingClips.begin(), t_loadingClips.end(),
+                                        [](const LoadingClipState& state) { return !state.element.get(); }),
+                         t_loadingClips.end());
+    for (auto handle : FindNodes(L"LoadingIndicatorLayer")) {
+        auto element = Obj<mux::FrameworkElement>(handle);
+        if (!element) continue;
+        if (std::any_of(t_loadingClips.begin(), t_loadingClips.end(),
+                        [&](const LoadingClipState& state) { return state.element.get() == element; }))
+            continue;
+        LoadingClipState state{winrt::make_weak(element), element.Clip(), muxm::RectangleGeometry()};
+        SizeLoadingClip(element, state.clip);
+        auto clip = state.clip;
+        state.sizeToken = element.SizeChanged([clip](const wf::IInspectable& sender, const mux::SizeChangedEventArgs&) {
+            if (auto el = sender.try_as<mux::FrameworkElement>()) SizeLoadingClip(el, clip);
+        });
+        element.Clip(state.clip);
+        t_loadingClips.push_back(std::move(state));
     }
 }
 
@@ -11335,6 +11400,7 @@ bool Ui_Tick() {
             UpdateProfileEmoji();
             UpdateSquareCorners();
             UpdateChatButtonHover();
+            UpdateLoadingClip();
         }
         stage = "downloads";
         UpdateDownloadsPopup();

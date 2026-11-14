@@ -10167,14 +10167,90 @@ static void UpdateTitleGap(const mux::XamlRoot& root, double buttonsTop, double 
     if (!btn || !parent) return;
     try {
         // Layout positions only: the row's own lift (MoveTitleHeader) left out.
+        // (and the button's own nudge, AlignSidebarHeader, which follows this lift)
         double mid = parent.TransformToVisual(nullptr).TransformPoint({0, 0}).Y + header.ActualOffset().y +
-                     btn.TransformToVisual(header).TransformPoint({0, (float)(btn.ActualHeight() / 2)}).Y;
+                     btn.TransformToVisual(header).TransformPoint({0, (float)(btn.ActualHeight() / 2)}).Y -
+                     btn.Translation().y;
         double lift = std::round(mid - (stripTop + barH / 2));
         g.headerLift = lift > 0 && lift <= 12 ? lift : 0;
     } catch (...) {
     }
     // Always up, toolbar out or not, so nothing in the sidebar moves when it comes down.
     MoveTitleHeader(root, true, 0);
+}
+
+// ---- The sidebar's top row level with the toolbar. Dia's header buttons (the logo / app menu, ⋯ or
+// Tidy's broom) draw their 32 px box 4 px below the top of the 44 px row, so their icons sit 2 px under
+// the toolbar's (and the toolbar's height and place change with Toolbar height, Toolbar in the title bar
+// and Hide toolbar). Each is nudged (Translation) so its box's middle is level with the toolbar buttons'.
+static thread_local std::vector<winrt::weak_ref<mux::UIElement>> t_headerAligned;
+
+// The middle of a button's hover box (BackgroundBorder; BackgroundRect in the space switcher), in window
+// DIPs, with its own Translation.
+static double BoxMid(const mux::FrameworkElement& b) {
+    auto box = FindByName(b, L"BackgroundBorder").try_as<mux::FrameworkElement>();
+    if (!box || box.ActualHeight() < 1) box = FindByName(b, L"BackgroundRect").try_as<mux::FrameworkElement>();
+    if (!box || box.ActualHeight() < 1) box = b;
+    return box.TransformToVisual(nullptr).TransformPoint({0, (float)(box.ActualHeight() / 2)}).Y;
+}
+
+static bool InsideOf(mux::DependencyObject d, const mux::DependencyObject& outer) {
+    for (; d; d = muxm::VisualTreeHelper::GetParent(d))
+        if (d == outer) return true;
+    return false;
+}
+
+static void AlignSidebarHeader() {
+    bool on = Engine_TweakOn(L"toolbarHeight") || TitleBarOn() || Engine_TweakOn(L"arcUrlBar") ||
+              Engine_TweakOn(L"hideToolbar");
+    t_headerAligned.erase(std::remove_if(t_headerAligned.begin(), t_headerAligned.end(), [](auto& w) { return !w.get(); }),
+                          t_headerAligned.end());
+    if (!on) {
+        for (auto& w : t_headerAligned)
+            if (auto el = w.get()) el.Translation({0, 0, 0});
+        t_headerAligned.clear();
+        return;
+    }
+    for (auto h : FindNodes(L"WindowDragHeader")) {
+        auto header = Obj<mux::FrameworkElement>(h);
+        if (!header || !header.XamlRoot() || header.ActualHeight() < 1 || !ShownOnScreen(header)) continue;
+        auto root = header.XamlRoot();
+        if (IsPeekRoot(root)) continue;
+        // The row's own lift (MoveTitleHeader, a composition offset that TransformToVisual leaves out).
+        double lift = 0;
+        if (auto it = t_titleGaps.find(winrt::get_abi(root)); it != t_titleGaps.end()) lift = it->second.headerY;
+        double target = std::numeric_limits<double>::quiet_NaN();
+        for (auto name : {L"BackButton", L"ReloadButton", L"ForwardButton"}) {
+            for (auto th : FindNodes(name)) {
+                auto tb = Obj<mux::FrameworkElement>(th);
+                if (!tb || tb.XamlRoot() != root || tb.ActualHeight() < 1 || !ShownOnScreen(tb)) continue;
+                target = BoxMid(tb) + (InsideOf(tb, header) ? lift : 0);  // (Arc for Mac moves them into the row)
+                break;
+            }
+            if (!std::isnan(target)) break;
+        }
+        // No toolbar to measure (Hide toolbar has it away, as when Dia starts): the row's own middle, for
+        // what hasn't been lined up yet; what has keeps its last nudge until the toolbar is back.
+        double rowMid = header.TransformToVisual(nullptr).TransformPoint({0, (float)(header.ActualHeight() / 2)}).Y + lift;
+        bool measured = !std::isnan(target) && std::abs(target - rowMid) <= 8;
+        int n = muxm::VisualTreeHelper::GetChildrenCount(header);
+        for (int i = 0; i < n; i++) {
+            // Dia's buttons in the row, and the space / profile name (HeaderContentHost) between them.
+            auto b = muxm::VisualTreeHelper::GetChild(header, i).try_as<mux::FrameworkElement>();
+            if (!b || !(b.try_as<muxc::Button>() || b.Name() == L"HeaderContentHost") ||
+                std::wstring_view(b.Name()).rfind(L"diatweaks", 0) == 0 ||
+                b.Visibility() != mux::Visibility::Visible || b.ActualHeight() < 1)
+                continue;
+            bool known = std::any_of(t_headerAligned.begin(), t_headerAligned.end(), [&](auto& w) { return w.get() == b; });
+            if (!measured && known) continue;
+            float now = b.Translation().y;
+            double mid = BoxMid(b) - now + lift;
+            double want = std::round(((measured ? target : rowMid) - mid) * 2) / 2;
+            if (std::abs(want) > 6) continue;
+            if (std::abs(now - want) > 0.25) b.Translation({0, (float)want, 0});
+            if (!known) t_headerAligned.push_back(winrt::make_weak<mux::UIElement>(b));
+        }
+    }
 }
 
 // For the "Hide window buttons" tweak (no animation) and for windows with no hidden toolbar.
@@ -11683,6 +11759,7 @@ bool Ui_Tick() {
             UpdateChatButtonHover();
             UpdateLoadingClip();
             UpdateBookmarkInMenu();
+            AlignSidebarHeader();
         }
         stage = "downloads";
         UpdateDownloadsPopup();

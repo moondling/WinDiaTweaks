@@ -8085,6 +8085,13 @@ static void LayoutArcWin(ArcWinBar& b) {
     if (std::abs(label.Margin().Left - textX) > 0.5) label.Margin({textX, 0, 0, 0});
     if (std::abs(pill.Margin().Left - siteX) > 0.5) pill.Margin({siteX, 0, 0, 0});
     if (std::abs(pill.Width() - (w + 2 * pad)) > 0.5 || std::isnan(pill.Width())) pill.Width(w + 2 * pad);
+    // As tall as the buttons beside it (28 px in a 32 px row looked lower than them).
+    {
+        double h = 0;
+        if (!buttons.empty()) h = buttons[0].ActualHeight();
+        else if (auto reload = FindByName(bar, L"ReloadButton")) h = reload.ActualHeight();
+        if (h >= 20 && h <= 40 && std::abs(pill.Height() - h) > 0.5) pill.Height(h);
+    }
     // Keep native buttons laid out together, with room for the site label.
     // Individual transforms passed XAML hit testing but clicks still failed.
     if (!buttons.empty()) {

@@ -8083,6 +8083,9 @@ static void LayoutArcWin(ArcWinBar& b) {
     double siteX = x + leftW;
     double textX = siteX + pad;
     if (std::abs(label.Margin().Left - textX) > 0.5) label.Margin({textX, 0, 0, 0});
+    // Centered as a box, a site name (lowercase, rarely a descender) sits ~2 px below the icons' middle:
+    // lifted to line up with them by eye.
+    if (label.Translation().y != -1.5f) label.Translation({0, -1.5f, 0});
     if (std::abs(pill.Margin().Left - siteX) > 0.5) pill.Margin({siteX, 0, 0, 0});
     if (std::abs(pill.Width() - (w + 2 * pad)) > 0.5 || std::isnan(pill.Width())) pill.Width(w + 2 * pad);
     // As tall as the buttons beside it (28 px in a 32 px row looked lower than them).

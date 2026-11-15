@@ -9242,7 +9242,11 @@ static void CompactTitleBar(TitleBarState& st) {
         // The centered URL layout owns the pill's margin and changes it as the site changes.
         if (elementName != L"diatweaksArcWinPill") {
             auto m = fe.Margin();
-            TitleSet(st, fe, mux::FrameworkElement::MarginProperty(), winrt::box_value(mux::Thickness{m.Left, 0, m.Right, 0}));
+            // Dia gives its toolbar a right margin for the window buttons when it thinks they're beside it;
+            // up here the title bar already leaves their room (ReserveTitleButtons), so it went twice and the
+            // page buttons (downloads, chat) stood 120 px off the window buttons.
+            double right = elementName == L"NavigationBarContent" ? 0 : m.Right;
+            TitleSet(st, fe, mux::FrameworkElement::MarginProperty(), winrt::box_value(mux::Thickness{m.Left, 0, right, 0}));
         }
         TitleSet(st, fe, mux::FrameworkElement::VerticalAlignmentProperty(), winrt::box_value(mux::VerticalAlignment::Center));
     }

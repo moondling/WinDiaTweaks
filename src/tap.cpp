@@ -1409,6 +1409,8 @@ static LONG CALLBACK CrashHandler(EXCEPTION_POINTERS* ep) {
     CrashWrite(line);
     snprintf(line, sizeof(line), "tweaks on: %s\r\n", g_crashTweaks[0] ? g_crashTweaks : "(none)");
     CrashWrite(line);
+    Peek_DescribeForCrash(line, sizeof(line));
+    CrashWrite(line);
     char where[700];
     if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2) {
         // What it touched: an address inside a module (an unloaded one shows as a bare address) or the heap.

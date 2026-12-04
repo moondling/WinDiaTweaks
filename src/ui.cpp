@@ -768,16 +768,16 @@ static void ApplyPreset(const std::wstring& preset) {
     std::vector<std::pair<std::wstring, std::wstring>> values{{L"preset", preset}};
     if (preset == L"custom") return Engine_SetMany({}, values);  // keep the patches as they are
     // Arc: the page fills the window with straight edges, the toolbar lives in the sidebar, Ctrl+T
-    // floats, no tab hover cards, an acrylic window, Peek, and media controls at the bottom of the sidebar.
+    // floats, no tab hover cards, an acrylic window, and media controls at the bottom of the sidebar.
     static const std::set<std::wstring> arc = {L"edgeToEdge",     L"squareCorners",       L"hideToolbar",
                                                L"arcUrlBar",      L"floatingNewTab",      L"hideTabSearchButton",
                                                L"chatButton",     L"hideTabHoverCard",    L"windowMaterial",
-                                               L"peek",           L"tidyTabs", L"mediaControls", L"arcPinnedTabs"};
+                                               L"tidyTabs",       L"mediaControls",       L"arcPinnedTabs"};
     // Arc (Windows): the same, but like Arc for Windows the toolbar stays, up in the title bar in the sidebar's
     // color (Toolbar in the title bar), with the site centered in it (the Centered address bar).
     static const std::set<std::wstring> arcWindows = {L"edgeToEdge",       L"squareCorners",    L"arcUrlBar",        L"titleBar",
                                                       L"floatingNewTab",   L"hideTabSearchButton", L"chatButton",
-                                                      L"hideTabHoverCard", L"windowMaterial",   L"peek",
+                                                      L"hideTabHoverCard", L"windowMaterial",
                                                       L"tidyTabs",         L"mediaControls",    L"arcPinnedTabs"};
     bool isArc = preset == L"arc", isArcWindows = preset == L"arcWindows";
     std::vector<std::pair<std::wstring, bool>> states;

@@ -5092,8 +5092,10 @@ static void EnsureTidyFrames() {
     });
 }
 
+static muxc::StackPanel FirstRowsPanel(const muxc::ScrollViewer& sv);
+
 static size_t TabsBelow(const muxc::ScrollViewer& sv) {
-    auto rows = FirstIn(sv, [](const mux::FrameworkElement& fe) { return fe.Name() == L"RowsPanel"; }).try_as<muxc::StackPanel>();
+    auto rows = FirstRowsPanel(sv);
     if (!rows || !rows.Children().Size()) return 0;
     auto canvas = rows.Children().GetAt(0).try_as<muxc::Canvas>();
     return canvas ? canvas.Children().Size() : 0;
@@ -5308,12 +5310,79 @@ static bool DiaSepAsking(const muxc::Grid& sep) {
     return t == L"clear";
 }
 
+// Dia's named elements inside one tab list (its TabSeparatorRow dividers, its RowsPanels), top first.
+// Found from the engine's list of elements and a short walk up from each, not by walking down through
+// every tab (with many pinned tabs the divider sits thousands of elements in). Kept until the tree
+// changes (a tab added, closed, moved, pinned...), and looked up again at most every 2 s otherwise.
+struct TabListParts {
+    winrt::weak_ref<muxc::ScrollViewer> list;
+    unsigned long long revision = ~0ull;
+    ULONGLONG found = 0;
+    std::vector<winrt::weak_ref<mux::FrameworkElement>> seps, rows;
+};
+static thread_local std::vector<TabListParts> t_tabListParts;
+
+static bool InsideOf(const mux::DependencyObject& el, const mux::DependencyObject& ancestor) {
+    int n = 0;
+    for (auto p = muxm::VisualTreeHelper::GetParent(el); p && n++ < 200; p = muxm::VisualTreeHelper::GetParent(p))
+        if (p == ancestor) return true;
+    return false;
+}
+
+static TabListParts& PartsOf(const muxc::ScrollViewer& sv) {
+    auto revision = Engine_TreeRevision();
+    auto now = GetTickCount64();
+    TabListParts* parts = nullptr;
+    for (auto it = t_tabListParts.begin(); it != t_tabListParts.end();) {
+        auto l = it->list.get();
+        if (!l) {
+            it = t_tabListParts.erase(it);
+            continue;
+        }
+        if (l == sv) parts = &*it;
+        ++it;
+    }
+    if (!parts) parts = &t_tabListParts.emplace_back(), parts->list = winrt::make_weak(sv);
+    if (parts->revision == revision && now - parts->found < 2000) return *parts;
+    parts->revision = revision, parts->found = now;
+    auto collect = [&](const wchar_t* name, std::vector<winrt::weak_ref<mux::FrameworkElement>>& out) {
+        std::vector<std::pair<double, mux::FrameworkElement>> found;
+        for (auto h : FindNodes(name)) {
+            try {  // (an element of another window's thread can't be used from here: skipped)
+                auto fe = Obj<mux::FrameworkElement>(h);
+                if (!fe || !InsideOf(fe, sv)) continue;
+                // Top to bottom, as a walk down the list meets them; ones not laid out (collapsed) last.
+                double y = fe.ActualHeight() > 0 ? fe.TransformToVisual(sv).TransformPoint({0, 0}).Y : 1e9;
+                found.push_back({y, fe});
+            } catch (...) {
+            }
+        }
+        std::stable_sort(found.begin(), found.end(), [](auto& a, auto& b) { return a.first < b.first; });
+        out.clear();
+        for (auto& [y, fe] : found) out.push_back(winrt::make_weak(fe));
+    };
+    collect(L"TabSeparatorRow", parts->seps);
+    collect(L"RowsPanel", parts->rows);
+    return *parts;
+}
+
+// The tab list's first RowsPanel (as the walk down found it: the top one).
+static muxc::StackPanel FirstRowsPanel(const muxc::ScrollViewer& sv) {
+    for (auto& w : PartsOf(sv).rows)
+        if (auto p = w.get().try_as<muxc::StackPanel>()) return p;
+    return nullptr;
+}
+
 // Dia's lasting divider below pinned tabs, in this tab list (it scrolls with the tabs), if it's shown.
 static muxc::Grid DiaPinnedSep(const muxc::ScrollViewer& sv) {
-    auto sep = FirstIn(sv, [](const mux::FrameworkElement& fe) {
-        return fe.Name() == L"TabSeparatorRow" && fe.Visibility() == mux::Visibility::Visible && fe.ActualHeight() > 0;
-    }).try_as<muxc::Grid>();
-    return sep && sep.IsLoaded() && sep.ColumnDefinitions().Size() >= 2 && !DiaSepAsking(sep) ? sep : nullptr;
+    if (!sv) return nullptr;
+    for (auto& w : PartsOf(sv).seps) {
+        auto fe = w.get();
+        if (!fe || fe.Visibility() != mux::Visibility::Visible || fe.ActualHeight() <= 0) continue;
+        auto sep = fe.try_as<muxc::Grid>();
+        return sep && sep.IsLoaded() && sep.ColumnDefinitions().Size() >= 2 && !DiaSepAsking(sep) ? sep : nullptr;
+    }
+    return nullptr;
 }
 
 // With pinned tabs, Tidy is about the other tabs only: the prompt says so and names the pinned ones (the
@@ -5567,6 +5636,25 @@ static void UpdateTidyTabs() {
         }
         if (!full) return;
     }
+    // How long the full scans take, logged now and then (a minute in, then every 10 minutes).
+    struct ScanTimer {
+        LARGE_INTEGER a{};
+        bool on;
+        explicit ScanTimer(bool on) : on(on) { QueryPerformanceCounter(&a); }
+        ~ScanTimer() {
+            if (!on) return;
+            static thread_local double total = 0, worst = 0;
+            static thread_local int n = 0, reports = 0;
+            LARGE_INTEGER b, f;
+            QueryPerformanceCounter(&b), QueryPerformanceFrequency(&f);
+            double ms = (b.QuadPart - a.QuadPart) * 1000.0 / f.QuadPart;
+            total += ms, worst = (std::max)(worst, ms), n++;
+            if (n >= (reports ? 1200 : 120)) {
+                Log("tidy: scan %.1f ms on average, %.1f ms at most (%d scans, %zu rows)", total / n, worst, n, t_tidyRows.size());
+                total = worst = 0, n = 0, reports++;
+            }
+        }
+    } timer(on);
     auto look = TidyOptions();
     for (auto it = t_tidyRows.begin(); it != t_tidyRows.end();) {
         auto& r = **it;
@@ -6737,22 +6825,18 @@ static void FlushArcTrailing(ArcState& st) {
             auto panel = parent.try_as<muxc::Panel>();
             if (layer && panel) {
                 // Paint order at that panel (all z 0, by index): page (with this toolbar), ..., sidebar, then
-                // Dia's overlay layers (command bar, ...). Keep that order but put the page just above the
-                // sidebar: sidebar 1, page 2, everything after the sidebar 3. (Not above the overlays: the page
-                // would cover the command bar.)
-                auto setZ = [&](const mux::UIElement& el, int z) {
-                    bool known = false;
-                    for (auto& [w, orig] : st.zSaved) known |= w.get() == el;
-                    if (!known) st.zSaved.push_back({winrt::make_weak(el), muxc::Canvas::GetZIndex(el)});
-                    if (muxc::Canvas::GetZIndex(el) < z) muxc::Canvas::SetZIndex(el, z);
-                };
-                bool afterSidebar = false;
+                // Dia's overlay layers (command bar, ...). Keep that order but put the page above the sidebar,
+                // by sending the sidebar to the bottom (z -1) rather than raising the page: layers Dia adds
+                // later (z 0, last) still paint on top, as Dia means them to. Its fullscreen layer (#77) is one:
+                // under a raised page it was hidden behind it, showing only through the sidebar.
                 for (auto const& c : panel.Children()) {
-                    if (c == layer) continue;
-                    if (std::find(chain.begin(), chain.end(), c) != chain.end()) setZ(c, 1), afterSidebar = true;
-                    else if (afterSidebar) setZ(c, 3);
+                    if (c == layer || std::find(chain.begin(), chain.end(), c) == chain.end()) continue;
+                    bool known = false;
+                    for (auto& [w, orig] : st.zSaved) known |= w.get() == c;
+                    if (!known) st.zSaved.push_back({winrt::make_weak(c), muxc::Canvas::GetZIndex(c)});
+                    if (muxc::Canvas::GetZIndex(c) > -1) muxc::Canvas::SetZIndex(c, -1);
+                    break;
                 }
-                if (afterSidebar) setZ(layer, 2);
             }
             break;
         }
@@ -10267,6 +10351,40 @@ static void AlignSidebarHeader() {
     }
 }
 
+// The window buttons are drawn above the toolbar strip: their branch of the window's tree comes after the
+// one holding the page and its toolbar. Since Dia 1.7 the page's branch can end up painted above them
+// (a higher z-index), and the shown toolbar then covers the buttons: they still work (the clicks go to
+// their non-client regions) but can't be seen. Put the buttons' branch back just above the page's.
+static void KeepCaptionAbove(const mux::FrameworkElement& grid, const mux::FrameworkElement& bar) {
+    if (!grid || !bar) return;
+    std::vector<mux::DependencyObject> barChain;
+    for (mux::DependencyObject d = bar; d; d = muxm::VisualTreeHelper::GetParent(d)) barChain.push_back(d);
+    mux::DependencyObject mine = grid;
+    for (auto parent = muxm::VisualTreeHelper::GetParent(mine); parent;
+         mine = parent, parent = muxm::VisualTreeHelper::GetParent(parent)) {
+        auto it = std::find(barChain.begin(), barChain.end(), parent);
+        if (it == barChain.end()) continue;
+        if (it == barChain.begin()) return;  // (the buttons inside the toolbar: nothing to do)
+        auto panel = parent.try_as<muxc::Panel>();
+        auto myLayer = mine.try_as<mux::UIElement>();
+        auto barLayer = (*std::prev(it)).try_as<mux::UIElement>();
+        if (!panel || !myLayer || !barLayer) return;
+        uint32_t myIndex = 0, barIndex = 0;
+        panel.Children().IndexOf(myLayer, myIndex);
+        panel.Children().IndexOf(barLayer, barIndex);
+        int myZ = muxc::Canvas::GetZIndex(myLayer), barZ = muxc::Canvas::GetZIndex(barLayer);
+        bool covered = barZ > myZ || (barZ == myZ && barIndex > myIndex);
+        if (!covered) return;
+        static thread_local bool logged = false;
+        if (!logged) {
+            logged = true;
+            Log("window buttons: under the page (z %d at %u, page z %d at %u): raised", myZ, myIndex, barZ, barIndex);
+        }
+        muxc::Canvas::SetZIndex(myLayer, barZ + 1);
+        return;
+    }
+}
+
 // For the "Hide window buttons" tweak (no animation) and for windows with no hidden toolbar.
 // barShift: how far the window's hidden toolbar is moved from where it rests (0 if it isn't managed, NaN
 // mid-slide).
@@ -10287,6 +10405,7 @@ static void UpdateCaptionButtons(const std::function<bool(const mux::FrameworkEl
             if (auto bar = Obj<mux::FrameworkElement>(bh); bar && bar.XamlRoot() == root && bar.ActualHeight() > 1) {
                 barH = bar.ActualHeight();
                 try {
+                    KeepCaptionAbove(fe, bar);
                     // Where the strip rests: the hidden toolbar's slide moves it, and the buttons must not
                     // follow it there (they'd lose the inset mid-slide and jump when it settles).
                     double shift = barShift(fe);
@@ -10350,6 +10469,10 @@ struct BarAnim {
     winrt::Microsoft::UI::Composition::RectangleClip hostClip{nullptr};
     winrt::Microsoft::UI::Composition::RectangleClip pageClip{nullptr};  // Dia's, on the web surface
     winrt::Windows::Foundation::Numerics::float2 pageTL{}, pageTR{};       // its own radii, put back
+    bool overlay = false;  // "Over the page": the page stays put, only the toolbar slides (see below)
+    // Over the page: the toolbar and its containers up to the group, raised above their siblings (Dia's
+    // start page is XAML laid after it), with the z-index each had.
+    std::vector<std::pair<winrt::weak_ref<mux::UIElement>, int>> raised;
 };
 static constexpr float kCutRadius = 7;  // the card's (and the page's bottom corners')
 
@@ -10432,6 +10555,36 @@ static void ClipBarGroup(BarAnim& a, const mux::FrameworkElement& g, double h) {
     if (cur.Y != r.Y || cur.X != r.X) a.clip.Rect(r);
     if (g.Clip() != a.clip) g.Clip(a.clip);
     RoundCut(a, g, h, cut);
+}
+
+// "Over the page" (hideToolbar = overlay): the page container stays moved up by the toolbar's height,
+// hidden or shown, so the page never moves or resizes. Only the toolbar slides, by a translation that
+// brings it back down over the top of the page. Web pages are Chromium windows above all of Dia's XAML,
+// so the toolbar can't draw over them: while it's out, their top is cut away (a window region) by as
+// much as the toolbar covers, and the toolbar shows (and takes clicks) there.
+static bool OverlayToolbar() { return Engine_TweakValue(L"hideToolbar") == L"overlay"; }
+static void UpdatePageClips();
+
+static void RaiseBar(BarAnim& a, bool raise) {
+    if (!raise) {
+        for (auto& [w, z] : a.raised)
+            if (auto el = w.get()) muxc::Canvas::SetZIndex(el, z);
+        a.raised.clear();
+        return;
+    }
+    if (!a.raised.empty()) return;
+    auto g = a.group.get();
+    auto b = a.bar.get();
+    if (!g || !b) return;
+    for (mux::DependencyObject d = b; d && d != g;) {
+        auto parent = muxm::VisualTreeHelper::GetParent(d);
+        if (parent.try_as<muxc::Panel>())
+            if (auto el = d.try_as<mux::UIElement>()) {
+                a.raised.push_back({winrt::make_weak(el), muxc::Canvas::GetZIndex(el)});
+                muxc::Canvas::SetZIndex(el, 1000);
+            }
+        d = parent;
+    }
 }
 
 // Dia's start page (New Tab) is drawn in XAML with effects, so moving it by margin re-lays it out every
@@ -10542,6 +10695,17 @@ static void UpdateThinToolbar() {
 static void ApplyOffset(BarAnim& a, double h, bool settled) {
     auto g = a.group.get();
     if (!g) return;
+    if (a.overlay) {
+        mux::Thickness m{a.saved.Left, a.saved.Top - h, a.saved.Right, a.saved.Bottom};
+        auto cur = g.Margin();
+        if (cur.Left != m.Left || cur.Top != m.Top || cur.Right != m.Right || cur.Bottom != m.Bottom) g.Margin(m);
+        if (auto b = a.bar.get()) {
+            float y = (float)(a.offset + h);
+            if (b.Translation().y != y) b.Translation({0.0f, y, 0.0f});
+        }
+        RaiseBar(a, true);
+        return;
+    }
     double top = a.offset;
     // On Dia's start page the page keeps one height even when settled (it centers its content, so a
     // resize would make it jump); so does any page while the toolbar is only out on hover (keepSize).
@@ -10590,6 +10754,7 @@ static void OnRendering(wf::IInspectable const&, wf::IInspectable const&) {
         if (!a.gpu) ApplyOffset(a, h, false);
         any = true;
     }
+    UpdatePageClips();  // (the cut-away top of the page follows the sliding toolbar)
     for (auto& [h, st] : t_arc)
         if (st.address.get()) FlushArcTrailing(st);
     if (!any) EnsureRendering(false);
@@ -10667,6 +10832,21 @@ static void UpdateHiddenToolbar() {
             a.to = 0;
         }
         auto barEl = a.bar.get();
+        // Over the page moves the toolbar itself, so it has to be the one on screen: Dia shows another
+        // toolbar on its start page (the one found first is then left empty, with no size).
+        if (a.overlay && (!barEl || barEl.ActualWidth() < 1)) {
+            auto live = FindVisual(group, [](const mux::DependencyObject& d) {
+                auto fe = d.try_as<mux::FrameworkElement>();
+                return fe && fe.Name() == L"NavigationBarHost" && fe.ActualWidth() >= 1;
+            }).try_as<mux::FrameworkElement>();
+            if (live && live != barEl) {
+                RaiseBar(a, false);
+                if (barEl) barEl.Translation({0.0f, 0.0f, 0.0f});
+                a.bar = winrt::make_weak(live);
+                barEl = live;
+                ApplyOffset(a, BarHeight(a), !a.animating);
+            }
+        }
         extern bool Tidy_Quiet();
         // Typing in the address bar (Ctrl+L) keeps it out; not while Tidy Tabs works its hidden chat (its
         // Chat button, in the toolbar, takes focus as the chat opens and gets it back as it closes).
@@ -10684,6 +10864,22 @@ static void UpdateHiddenToolbar() {
         a.keepSize = hide && !held;
         a.lift = hide ? TitleGapFor(group, a.saved.Top) : 0;
         double target = !hide ? 0 : want ? -a.lift : -h;
+        // Over the page or pushing it down (switching the option, or the tweak going off, which hands the
+        // page back to Dia's layout): finish any slide where it was heading, then carry on the new way.
+        bool overlay = hide && Engine_TweakOn(L"hideToolbar") && OverlayToolbar();
+        if (a.overlay != overlay) {
+            if (a.gpu) SetTranslation(group, 0, false, 0), a.gpu = false;
+            if (a.overlay && barEl) barEl.Translation({0.0f, 0.0f, 0.0f});
+            if (a.overlay) RaiseBar(a, false);
+            if (overlay) {
+                if (group.Clip() == a.clip) group.Clip(a.savedClip);
+                UnroundCut(a);
+            }
+            a.overlay = overlay;
+            a.animating = false;
+            a.offset = a.to;
+            ApplyOffset(a, h, true);
+        }
         if (!hide && !a.animating && a.offset > -0.5) {
             // Tweak off and the toolbar is fully back: hand Dia its own margin, clip and corners back.
             group.Margin(a.saved);
@@ -10706,14 +10902,108 @@ static void UpdateHiddenToolbar() {
         a.to = target;
         a.start = NowMs();
         a.animating = true;
-        a.gpu = Ui_State(L"newTab");
+        a.gpu = !a.overlay && Ui_State(L"newTab");
         if (!want || a.gpu) ApplyOffset(a, h, false);  // grow the page once up front; then it only moves
         if (a.gpu) SetTranslation(group, (float)(target - a.from), true, SlideMs(want));
         EnsureRendering(true);
     }
     for (auto it = t_bars.begin(); it != t_bars.end();)
         it = it->second.group.get() ? std::next(it) : t_bars.erase(it);
+    UpdatePageClips();
     UpdateCaptionsForToolbar();
+}
+
+// ---- Over the page: the page windows' tops cut away under the toolbar.
+// The windows given a region here, with the rects last cut from each (window pixels).
+static thread_local std::map<HWND, std::vector<RECT>> t_pageClips;
+
+static void UnclipPage(HWND w) {
+    if (IsWindow(w)) SetWindowRgn(w, nullptr, TRUE);
+}
+
+static void UpdatePageClips() {
+    // Where each window's overlaid toolbars are now, in screen pixels.
+    std::map<HWND, std::vector<RECT>> bars;
+    for (auto& [hnd, a] : t_bars) {
+        if (!a.managed || !a.overlay) continue;
+        auto g = a.group.get();
+        auto b = a.bar.get();
+        if (!g || !b) continue;
+        auto root = g.XamlRoot();
+        if (!root) continue;
+        double h = BarHeight(a);
+        double shown = a.offset + h;  // how much of the toolbar is in the window
+        if (shown < 0.5) continue;
+        HWND top = TopWindowFor(root);
+        if (!top) continue;
+        double sc = root.RasterizationScale();
+        // The group sits a toolbar's height above where Dia would put it; the toolbar is at its top and
+        // slides down by `shown`.
+        auto at = g.TransformToVisual(nullptr).TransformPoint({0, 0});
+        double barLeft = b.TransformToVisual(g).TransformPoint({0, 0}).X + at.X;
+        POINT origin{0, 0};
+        ClientToScreen(top, &origin);
+        RECT r{origin.x + (LONG)std::floor(barLeft * sc), origin.y + (LONG)std::floor((at.Y + h) * sc),
+               origin.x + (LONG)std::ceil((barLeft + b.ActualWidth()) * sc),
+               origin.y + (LONG)std::ceil((at.Y + h + shown) * sc)};
+        if (r.right > r.left && r.bottom > r.top) bars[top].push_back(r);
+    }
+    // Every page window (Dia's Chromium windows, not the Tidy Tabs chat kept hidden) under one of them.
+    std::map<HWND, std::vector<RECT>> want;
+    for (auto& [top, rects] : bars) {
+        struct Ctx {
+            HWND top;
+            const std::vector<RECT>* rects;
+            std::map<HWND, std::vector<RECT>>* want;
+        } ctx{top, &rects, &want};
+        EnumChildWindows(top, [](HWND w, LPARAM l) -> BOOL {
+            auto& c = *(Ctx*)l;
+            if (GetParent(w) != c.top) return TRUE;
+            wchar_t cls[64];
+            GetClassNameW(w, cls, 64);
+            RECT wr, on;
+            if (wcscmp(cls, L"Chrome_WidgetWin_1") || t_tidyMasked.count(w) || !IsWindowVisible(w) || !GetWindowRect(w, &wr))
+                return TRUE;
+            std::vector<RECT> cut;
+            for (auto& r : *c.rects)
+                if (IntersectRect(&on, &r, &wr)) cut.push_back({on.left - wr.left, on.top - wr.top, on.right - wr.left, on.bottom - wr.top});
+            if (!cut.empty()) (*c.want)[w] = cut;
+            return TRUE;
+        }, (LPARAM)&ctx);
+    }
+    auto same = [](const std::vector<RECT>& x, const std::vector<RECT>& y) {
+        if (x.size() != y.size()) return false;
+        for (size_t i = 0; i < x.size(); i++)
+            if (!EqualRect(&x[i], &y[i])) return false;
+        return true;
+    };
+    for (auto it = t_pageClips.begin(); it != t_pageClips.end();) {
+        if (!want.count(it->first)) {
+            UnclipPage(it->first);
+            it = t_pageClips.erase(it);
+        } else
+            ++it;
+    }
+    for (auto& [w, cut] : want) {
+        auto old = t_pageClips.find(w);
+        if (old != t_pageClips.end() && same(old->second, cut)) continue;
+        if (old == t_pageClips.end()) {
+            // A shape someone else gave it (Dia's, or another tweak's): leave that window alone.
+            HRGN cur = CreateRectRgn(0, 0, 0, 0);
+            bool has = GetWindowRgn(w, cur) != ERROR;
+            DeleteObject(cur);
+            if (has) continue;
+        }
+        // Everything (the window can grow) but the toolbar.
+        HRGN rgn = CreateRectRgn(-32768, -32768, 32767, 32767);
+        for (auto& r : cut) {
+            HRGN hole = CreateRectRgnIndirect(&r);
+            CombineRgn(rgn, rgn, hole, RGN_DIFF);
+            DeleteObject(hole);
+        }
+        SetWindowRgn(w, rgn, TRUE);  // the system now owns `rgn`
+        t_pageClips[w] = cut;
+    }
 }
 
 // Dia also lays an invisible window over the toolbar strip (BoostBrowser.WindowCaptionInputSink before

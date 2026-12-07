@@ -175,7 +175,6 @@ void FaultTestIfAsked() {
     winrt::attach_abi(info, &badVtable);
     (void)info.PlaybackStatus();
 }
-
 void WorkerBody() {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
     struct Apartment { ~Apartment() { winrt::uninit_apartment(); } } apartment;

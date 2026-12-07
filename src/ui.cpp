@@ -10527,12 +10527,6 @@ static double BoxMid(const mux::FrameworkElement& b) {
     return box.TransformToVisual(nullptr).TransformPoint({0, (float)(box.ActualHeight() / 2)}).Y;
 }
 
-static bool InsideOf(mux::DependencyObject d, const mux::DependencyObject& outer) {
-    for (; d; d = muxm::VisualTreeHelper::GetParent(d))
-        if (d == outer) return true;
-    return false;
-}
-
 static void AlignSidebarHeader() {
     bool on = Engine_TweakOn(L"toolbarHeight") || TitleBarOn() || Engine_TweakOn(L"arcUrlBar") ||
               Engine_TweakOn(L"hideToolbar");

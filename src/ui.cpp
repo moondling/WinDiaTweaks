@@ -7814,6 +7814,7 @@ static void ScheduleAnchor() {
 }
 
 static void ScheduleTitleBar();
+static void ScheduleNewTabEffect();
 void Ui_ElementAdded(const std::wstring& name) {
     // A tab's toolbar arrives at Dia's 40 px: thin it (Arc URL bar) before its first frame, or the page under it
     // is drawn 4 px lower for a frame and jumps back.
@@ -7839,6 +7840,7 @@ void Ui_ElementAdded(const std::wstring& name) {
             });
     if (name == L"ToolbarArea" || name == L"SubmitButton") ScheduleCleanSearchBox();
     if (name == L"PopoverLayoutRoot" || name == L"CommandBarContainerRoot") ScheduleAnchor();
+    if (name == L"CommandBarContainerRoot" || name == L"VariantHost") ScheduleNewTabEffect();
     if (name == L"NavigationBarContent" || name == L"NavigationBarHost" || name == L"MinimizeButton" ||
         name == L"VariantHost")
         ScheduleToolbarLook();
@@ -8781,6 +8783,68 @@ static void StyleStartPages() {
     }
     t_start.erase(std::remove_if(t_start.begin(), t_start.end(), [](const StartPageState& x) { return !x.box.get(); }),
                   t_start.end());
+}
+
+// ---------------------------------------------------------------- Still New Tab background
+// Dia's New Tab page draws its moving background glow/effect in the page's first layer, an empty
+// ContentControl under the logo and the bar (the effect is a composition visual inside it). That layer is
+// collapsed; the page's own background color, the logo and the bar stay.
+struct HiddenLayer {
+    winrt::weak_ref<mux::UIElement> el;
+    mux::Visibility vis;
+};
+static thread_local std::vector<HiddenLayer> t_newTabEffects;
+static thread_local bool t_newTabEffectPending = false;
+static thread_local winrt::event_token t_newTabEffectToken{};
+
+static bool InPopover(mux::DependencyObject d) {
+    for (; d; d = muxm::VisualTreeHelper::GetParent(d))
+        if (auto a = d.try_as<mux::FrameworkElement>(); a && a.Name() == L"PopoverLayoutRoot") return true;
+    return false;
+}
+
+static void UpdateNewTabEffect() {
+    if (!Engine_TweakOn(L"stillNewTab")) {
+        for (auto& x : t_newTabEffects)
+            if (auto e = x.el.get()) e.Visibility(x.vis);
+        t_newTabEffects.clear();
+        return;
+    }
+    t_newTabEffects.erase(std::remove_if(t_newTabEffects.begin(), t_newTabEffects.end(),
+                                         [](const HiddenLayer& x) { return !x.el.get(); }),
+                          t_newTabEffects.end());
+    for (auto h : FindNodes(L"CommandBarContainerRoot")) {
+        auto bar = Obj<mux::FrameworkElement>(h);
+        if (!bar || InPopover(bar)) continue;
+        auto page = muxm::VisualTreeHelper::GetParent(bar).try_as<muxc::Panel>();
+        if (!page) continue;
+        for (auto const& c : page.Children()) {
+            if (c == bar) break;
+            auto cc = c.try_as<muxc::ContentControl>();
+            if (!cc) continue;  // (a backdrop Canvas isn't the moving background)
+            bool known = std::any_of(t_newTabEffects.begin(), t_newTabEffects.end(),
+                                     [&](const HiddenLayer& x) { return x.el.get() == c; });
+            if (!known) {
+                t_newTabEffects.push_back({winrt::make_weak(c), c.Visibility()});
+                Log("still new tab: hid background layer %.0fx%.0f", cc.ActualWidth(), cc.ActualHeight());
+            }
+            if (c.Visibility() != mux::Visibility::Collapsed) c.Visibility(mux::Visibility::Collapsed);
+            break;  // only the first layer
+        }
+    }
+}
+
+static void ScheduleNewTabEffect() {
+    if (t_newTabEffectPending || !Engine_TweakOn(L"stillNewTab")) return;
+    t_newTabEffectPending = true;
+    t_newTabEffectToken = muxm::CompositionTarget::Rendering([](auto&&, auto&&) {
+        muxm::CompositionTarget::Rendering(t_newTabEffectToken);
+        t_newTabEffectPending = false;
+        try {
+            UpdateNewTabEffect();
+        } catch (...) {
+        }
+    });
 }
 
 // ---------------------------------------------------------------- Arc: Ctrl+T = empty command bar
@@ -12259,6 +12323,7 @@ bool Ui_Tick() {
         UpdateAddressBars();
         stage = "startPages";
         StyleStartPages();
+        UpdateNewTabEffect();
         stage = "hiddenToolbar";
         UpdateHiddenToolbar();
         UpdateAddressButtonHover();

@@ -27,6 +27,7 @@ At the top of **Patches**, **Preset** sets everything at once:
 | Edge-to-edge web content | Removes the gap between pages and the window edge |
 | Square corners by the sidebar | Pages meet the sidebar and window edges with straight corners |
 | Hide link address ✨ | Hides the address Dia shows at the bottom left while the pointer is over a link |
+| Still New Tab background ✨ | Turns off the moving glow and background effect on New Tab pages while keeping the logo and search box |
 | **Toolbar** | |
 | Hide toolbar (reveal on hover) | Hides the toolbar; it slides back in while the pointer is at the top of the window, sliding over the page so it stays put (or, as before, pushing it down), and stays a moment after the pointer leaves. In a window, the top edge lets the pointer through to the toolbar instead of resizing, until it has rested there 1.5 s |
 | Show toolbar with the sidebar | With the toolbar hidden, shows it while the sidebar is open |

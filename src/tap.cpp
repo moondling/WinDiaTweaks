@@ -174,6 +174,12 @@ static void LoadConfig() {
         if (line.rfind(L"value:", 0) == 0) { cur->value = Trim(line.substr(6)); continue; }
         if (line.rfind(L"switch:", 0) == 0) { cur->noSwitch = Trim(line.substr(7)) == L"none"; continue; }
         if (line.rfind(L"restart:", 0) == 0) { cur->restart = Trim(line.substr(8)) == L"yes"; continue; }
+        if (line.rfind(L"range:", 0) == 0) {
+            double a = 0, b = 0, s = 1;
+            if (swscanf(line.c_str() + 6, L" %lf , %lf , %lf", &a, &b, &s) >= 2 && b > a)
+                cur->rangeMin = a, cur->rangeMax = b, cur->rangeStep = s > 0 ? s : 1;
+            continue;
+        }
         if (line.rfind(L"choices:", 0) == 0) {
             std::wstringstream cs(line.substr(8));
             std::wstring part;

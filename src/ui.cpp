@@ -42,6 +42,12 @@
 #include <winrt/Microsoft.UI.Xaml.Documents.h>
 #include <winrt/Windows.Data.Json.h>
 #include <appmodel.h>
+#include <shlobj.h>
+#include <shellapi.h>
+#include <winrt/Windows.Storage.Streams.h>
+#include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
+#include <optional>
+#include "suggest.h"
 
 #include <atomic>
 #include <fstream>
@@ -650,6 +656,53 @@ static mux::FrameworkElement Row(const TweakInfo& t) {
         controls.Children().Append(box);
     } else if (key == L"profileEmoji") {
         // (its option holds every profile's emoji: chosen in Settings > Profiles and the profile menu, not here)
+    } else if (t.rangeMax > t.rangeMin) {
+        // A number on a slider, with its value beside it. Written to tweaks.conf once the slider rests
+        // (not on every step of a drag).
+        muxc::Slider slider;
+        slider.Minimum(t.rangeMin);
+        slider.Maximum(t.rangeMax);
+        slider.StepFrequency(t.rangeStep);
+        slider.SmallChange(t.rangeStep);
+        slider.Width(160);
+        slider.VerticalAlignment(mux::VerticalAlignment::Center);
+        double v = t.rangeMin;
+        try {
+            v = std::stod(t.value);
+        } catch (...) {
+        }
+        slider.Value((std::clamp)(v, t.rangeMin, t.rangeMax));
+        winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(slider, t.title.empty() ? key : t.title);
+        muxc::TextBlock shown;
+        shown.MinWidth(28);
+        shown.VerticalAlignment(mux::VerticalAlignment::Center);
+        shown.TextAlignment(mux::TextAlignment::Right);
+        auto text = [](double x) {
+            wchar_t buf[32];
+            swprintf(buf, 32, L"%g", std::round(x * 100) / 100);
+            return std::wstring(buf);
+        };
+        shown.Text(text(slider.Value()));
+        auto timer = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread().CreateTimer();
+        timer.Interval(std::chrono::milliseconds(350));
+        timer.IsRepeating(false);
+        auto ws = winrt::make_weak(slider);
+        timer.Tick([key, ws, text](auto&&, auto&&) {
+            auto s = ws.get();
+            if (!s) return;
+            std::wstring val = text(s.Value());
+            if (val != Engine_TweakValue(key)) Engine_SetTweak(key, Engine_TweakOn(key), &val);
+        });
+        auto wt = winrt::make_weak(shown);
+        slider.ValueChanged([timer, wt, text](auto&&, muxc::Primitives::RangeBaseValueChangedEventArgs const& e) {
+            if (auto tb = wt.get()) tb.Text(text(e.NewValue()));
+            if (t_syncing) return;
+            timer.Stop();
+            timer.Start();
+        });
+        slider.IsEnabled(!Engine_SafeMode());
+        controls.Children().Append(shown);
+        controls.Children().Append(slider);
     } else if (!t.value.empty()) {
         muxc::TextBox box;
         box.Text(t.value);
@@ -739,6 +792,8 @@ static mux::FrameworkElement Section(const std::wstring& name, const std::vector
     sec.Children().Append(card);
     return sec;
 }
+
+static mux::FrameworkElement ShortcutsSection();  // (with the Shortcuts patch, further down)
 
 static mux::FrameworkElement ButtonRow(const wchar_t* glyph, const std::wstring& title, const std::wstring& desc,
                                        const std::wstring& button, std::function<void()> onClick) {
@@ -1246,11 +1301,13 @@ static mux::FrameworkElement BuildPage(NavHook& hook) {
     std::map<std::wstring, std::vector<mux::FrameworkElement>> sections;
     for (auto& t : Engine_Tweaks()) {
         if (t.key == L"preset" || t.key == L"checkForUpdates") continue;  // shown on top, under Preset / Updates
+        if (t.key == L"shortcuts") continue;  // its own section, with a row per shortcut (below)
         std::wstring s = t.section.empty() ? L"Other" : t.section;
         if (!sections.count(s)) order.push_back(s);
         sections[s].push_back(Row(t));
     }
     for (auto& s : order) stack.Children().Append(Section(s, sections[s]));
+    if (auto sc = ShortcutsSection()) stack.Children().Append(sc);
 
     stack.Children().Append(Section(
         L"DiaTweaks",
@@ -5779,6 +5836,139 @@ static void UpdateDownloadsPopup() {
     });
 }
 
+// --- Downloads folder button: a folder icon in the downloads list's header, left of Clear, that opens
+// the folder Dia saves downloads to in File Explorer.
+
+// Dia's download folder: Chromium's download.default_directory for the last used profile, if set;
+// else Windows' Downloads folder. Reads files, so call it off the UI thread.
+static std::wstring DiaDownloadFolder() {
+    namespace json = winrt::Windows::Data::Json;
+    std::wstring dir;
+    try {
+        auto read = [](const std::wstring& path, json::JsonObject& out) {
+            std::ifstream in(path, std::ios::binary);
+            if (!in) return false;
+            std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            return json::JsonObject::TryParse(winrt::to_hstring(text), out);
+        };
+        auto child = [](const json::JsonObject& o, const wchar_t* key) -> json::JsonObject {
+            if (!o) return nullptr;
+            auto v = o.TryLookup(key);
+            return v && v.ValueType() == json::JsonValueType::Object ? v.GetObject() : nullptr;
+        };
+        // Dia is packaged: its user data is in the package's LocalCache, which the process also sees at
+        // the usual %LOCALAPPDATA% path.
+        std::vector<std::wstring> roots;
+        if (const wchar_t* la = _wgetenv(L"LOCALAPPDATA")) {
+            roots.push_back(std::wstring(la) + L"\\Dia\\User Data");
+            UINT32 n = 0;
+            if (GetCurrentPackageFamilyName(&n, nullptr) == ERROR_INSUFFICIENT_BUFFER && n) {
+                std::wstring fam(n, L'\0');
+                if (GetCurrentPackageFamilyName(&n, fam.data()) == ERROR_SUCCESS) {
+                    fam.resize(wcslen(fam.c_str()));
+                    roots.push_back(std::wstring(la) + L"\\Packages\\" + fam + L"\\LocalCache\\Local\\Dia\\User Data");
+                }
+            }
+        }
+        for (auto& root : roots) {
+            std::wstring profile = L"Default";
+            json::JsonObject state{nullptr};
+            if (read(root + L"\\Local State", state))
+                if (auto p = child(state, L"profile"))
+                    if (auto last = p.TryLookup(L"last_used"); last && last.ValueType() == json::JsonValueType::String &&
+                                                              !last.GetString().empty())
+                        profile = last.GetString();
+            json::JsonObject prefs{nullptr};
+            if (!read(root + L"\\" + profile + L"\\Preferences", prefs)) continue;
+            if (auto d = child(prefs, L"download"))
+                if (auto v = d.TryLookup(L"default_directory"); v && v.ValueType() == json::JsonValueType::String)
+                    dir = v.GetString();
+            break;
+        }
+    } catch (...) {
+    }
+    DWORD attr = dir.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(dir.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        dir.clear();
+        PWSTR p = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &p))) dir = p;
+        CoTaskMemFree(p);
+    }
+    return dir;
+}
+
+static void OpenDownloadFolder() {
+    std::thread([] {
+        HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        std::wstring dir = DiaDownloadFolder();
+        if (!dir.empty()) {
+            auto r = (INT_PTR)ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            Log("downloads folder: opened %ls (%d)", dir.c_str(), (int)r);
+        }
+        if (SUCCEEDED(co)) CoUninitialize();
+    }).detach();
+}
+
+static void UpdateDownloadsFolderButton() {
+    bool on = Engine_TweakOn(L"downloadsFolderButton");
+    for (auto h : FindNodes(L"ClearDownloadsButton")) {
+        auto clear = Obj<muxc::Button>(h);
+        auto header = clear ? muxm::VisualTreeHelper::GetParent(clear).try_as<muxc::Grid>() : nullptr;
+        if (!header) continue;
+        muxc::Button folder{nullptr};
+        for (auto const& c : header.Children())
+            if (auto b = c.try_as<muxc::Button>(); b && b.Name() == L"diatweaksDownloadsFolder") folder = b;
+        if (!on) {
+            uint32_t i;
+            if (folder && header.Children().IndexOf(folder, i)) header.Children().RemoveAt(i);
+            continue;
+        }
+        if (!folder) {
+            folder = muxc::Button();
+            folder.Name(L"diatweaksDownloadsFolder");
+            if (auto style = clear.Style()) folder.Style(style);  // Dia's look for the header's buttons
+            folder.Padding({0, 0, 0, 0});
+            folder.Width(28);
+            folder.MinWidth(0);
+            folder.VerticalAlignment(mux::VerticalAlignment::Center);
+            folder.HorizontalAlignment(mux::HorizontalAlignment::Right);
+            muxc::FontIcon icon;
+            icon.Glyph(L"\xE838");  // FolderOpen
+            icon.FontSize(14);
+            folder.Content(icon);
+            muxc::ToolTipService::SetToolTip(folder, box_value(L"Open downloads folder"));
+            mux::Automation::AutomationProperties::SetName(folder, L"Open downloads folder");
+            folder.Click([](auto&&, auto&&) { OpenDownloadFolder(); });
+            header.Children().Append(folder);
+        }
+        // In the title's (star) column, at its right end: just left of Clear's (auto) column, or at the
+        // header's right edge while Clear is hidden (that column is then empty).
+        int col = (std::max)(0, muxc::Grid::GetColumn(clear) - 1);
+        if (muxc::Grid::GetColumn(folder) != col) muxc::Grid::SetColumn(folder, col);
+        if (muxc::Grid::GetRow(folder) != muxc::Grid::GetRow(clear)) muxc::Grid::SetRow(folder, muxc::Grid::GetRow(clear));
+        double h = clear.ActualHeight() > 0 ? clear.ActualHeight() : 24;
+        if (std::abs(folder.Height() - h) > 0.5 || std::isnan(folder.Height())) folder.Height(h);
+        if (folder.MinHeight() != 0) folder.MinHeight(0);
+        // Clear's rounded hover: its corner radius (on the button, or on its template's background), else 4.
+        auto radiusOf = [](const muxc::Button& b) {
+            auto r = b.CornerRadius();
+            if (r.TopLeft > 0) return r;
+            if (auto bg = FindByName(b, L"BackgroundRect").try_as<muxc::Border>(); bg && bg.CornerRadius().TopLeft > 0)
+                return bg.CornerRadius();
+            return mux::CornerRadius{4, 4, 4, 4};
+        };
+        auto want = radiusOf(clear);
+        if (folder.CornerRadius() != want) folder.CornerRadius(want);
+        if (auto bg = FindByName(folder, L"BackgroundRect").try_as<muxc::Border>(); bg && bg.CornerRadius() != want) bg.CornerRadius(want);
+        // Its hover drawn whole: the template's parts aren't clipped to a box smaller than the button.
+        if (auto rg = FindByName(folder, L"RootGrid").try_as<muxc::Grid>(); rg && rg.CornerRadius() != want) rg.CornerRadius(want);
+        mux::Thickness m{0, 0, 2, 0};  // (with the header's column spacing, a small gap from Clear)
+        if (col == muxc::Grid::GetColumn(clear) && clear.Visibility() == mux::Visibility::Visible) m.Right = clear.ActualWidth() + 6;
+        auto cur = folder.Margin();
+        if (cur.Left != m.Left || cur.Right != m.Right || cur.Top != m.Top || cur.Bottom != m.Bottom) folder.Margin(m);
+    }
+}
+
 // --- Hide tab hover card: the card (title, site, pin/bookmark/... buttons) Dia shows when the pointer
 // rests on a tab or pinned tab. It's a flyout whose content holds TitleText, SubtitleText and
 // ActionsRow; its FlyoutPresenter is collapsed, so nothing is drawn and nothing can be clicked.
@@ -7184,6 +7374,40 @@ static bool ToolbarReadyForMove(const mux::FrameworkElement& bar) {
     return NowMs() - it->since >= 2000;
 }
 
+// Keep the borrowed SidebarToggleButton pinned Visible in split view, unless Hide sidebar button is on.
+// Re-synced every pass so toggling Hide sidebar button on or off takes effect without switching tabs.
+static void SyncMovedToggle(ArcState& st) {
+    bool hide = Engine_TweakOn(L"hideSidebarButton");
+    for (auto& m : st.moved) {
+        auto el = m.keep ? m.keep : m.el.get();
+        auto toggle = el ? el.try_as<mux::FrameworkElement>() : nullptr;
+        if (!toggle || toggle.Name() != L"SidebarToggleButton") continue;
+        if (hide) {
+            if (m.pinned) {
+                toggle.UnregisterPropertyChangedCallback(mux::UIElement::VisibilityProperty(), m.visToken);
+                if (m.visBinding) toggle.SetBinding(mux::UIElement::VisibilityProperty(), m.visBinding);
+                else if (m.visLocal && m.visLocal != mux::DependencyProperty::UnsetValue())
+                    toggle.SetValue(mux::UIElement::VisibilityProperty(), m.visLocal);
+                else toggle.ClearValue(mux::UIElement::VisibilityProperty());
+                m.pinned = false;
+                m.visToken = 0;
+                m.visBinding = nullptr;
+                m.visLocal = nullptr;
+            }
+            if (toggle.Visibility() != mux::Visibility::Collapsed) toggle.Visibility(mux::Visibility::Collapsed);
+        } else if (!m.pinned) {
+            m.pinned = true;
+            if (auto be = toggle.GetBindingExpression(mux::UIElement::VisibilityProperty())) m.visBinding = be.ParentBinding();
+            m.visLocal = toggle.ReadLocalValue(mux::UIElement::VisibilityProperty());
+            toggle.Visibility(mux::Visibility::Visible);
+            m.visToken = toggle.RegisterPropertyChangedCallback(mux::UIElement::VisibilityProperty(), [](mux::DependencyObject const& o, auto&&) {
+                if (Engine_TweakOn(L"hideSidebarButton")) return;
+                if (auto u = o.try_as<mux::UIElement>(); u && u.Visibility() != mux::Visibility::Visible) u.Visibility(mux::Visibility::Visible);
+            });
+        }
+    }
+}
+
 static void AdoptActiveTab(ArcState& st, bool sidebar = true) {
     auto paging = st.paging.get();
     auto left = st.left.get(), right = st.right.get(), url = st.url.get();
@@ -7266,16 +7490,7 @@ static void AdoptActiveTab(ArcState& st, bool sidebar = true) {
     auto navStack = muxm::VisualTreeHelper::GetParent(back).try_as<muxc::Panel>();  // the toolbar's left part
     mux::Thickness none{0, 0, 0, 0};
     bool moveToggle = toggle && MoveInto(st, toggle, left, none, mux::HorizontalAlignment::Left);
-    if (moveToggle && !Engine_TweakOn(L"hideSidebarButton")) {
-        auto& m = st.moved.back();
-        m.pinned = true;
-        if (auto be = toggle.GetBindingExpression(mux::UIElement::VisibilityProperty())) m.visBinding = be.ParentBinding();
-        m.visLocal = toggle.ReadLocalValue(mux::UIElement::VisibilityProperty());
-        toggle.Visibility(mux::Visibility::Visible);
-        m.visToken = toggle.RegisterPropertyChangedCallback(mux::UIElement::VisibilityProperty(), [](mux::DependencyObject const& o, auto&&) {
-            if (auto u = o.try_as<mux::UIElement>(); u && u.Visibility() != mux::Visibility::Visible) u.Visibility(mux::Visibility::Visible);
-        });
-    }
+    if (moveToggle) SyncMovedToggle(st);
     MoveInto(st, back, right, none, mux::HorizontalAlignment::Left);
     MoveInto(st, fwd, right, none, mux::HorizontalAlignment::Left);
     MoveInto(st, reload, right, none, mux::HorizontalAlignment::Left);
@@ -7645,19 +7860,37 @@ static void UnthemePopovers() {
     t_popoverThemes.clear();
 }
 
+static mux::FrameworkElement CommandBarIn(const mux::FrameworkElement& layout);
+static void LightboxAttach(const mux::FrameworkElement& layout, const mux::FrameworkElement& bar);
+static void LightboxClosed(const mux::FrameworkElement& layout);
+static void ArcLookRestoreIn(const mux::FrameworkElement& layout);
+static void SetCommandBarDim(const mux::FrameworkElement& layout, bool show);
+
 static void PlaceCommandBar(const mux::FrameworkElement& layout) {
     ThemePopover(layout);
     bool lifted = t_lift.popup && t_lift.layout.get() == layout;
     // Closing: leave a lifted card where it is (collapsed, so not shown). Moving it mid-close cuts Dia's
     // closing short, and Dia then never starts the page's loading animation in the pill.
-    if (layout.Visibility() != mux::Visibility::Visible) return;
+    if (layout.Visibility() != mux::Visibility::Visible) {
+        LightboxClosed(layout);
+        SetCommandBarDim(layout, false);
+        return;
+    }
     auto bar = FindVisual(layout, [](const mux::DependencyObject& d) {
         auto fe = d.try_as<mux::FrameworkElement>();
         return fe && fe.Name() == L"CommandBarContainerRoot";
     }).try_as<mux::FrameworkElement>();
+    auto shown = bar ? CommandBarIn(layout) : nullptr;  // (the bar on show, not one left hidden in there)
+    if (!shown) {  // some other popover (site menu, ...): the Arc look and the list go
+        ArcLookRestoreIn(layout);
+        LightboxClosed(layout);
+        SetCommandBarDim(layout, false);
+    }
     if (!bar) return;  // some other popover (site menu, ...): leave it alone
+    if (shown) LightboxAttach(layout, shown);  // Arc-style suggestions, when chosen
     // Centered over the page: the Ctrl+T bar (Floating new tab bar patch), and every bar in Arc (Windows).
     bool floating = InNewTabMode() || ArcWindowsOn();
+    SetCommandBarDim(layout, floating && shown);
     bool arc = ArcSidebarOn();
     if (!floating && !arc) {
         if (lifted) UnliftCommandBar();
@@ -7869,6 +8102,7 @@ static void UpdateArcBar() {
             BuildArcRows(st, paging);
         }
         AdoptActiveTab(st);
+        SyncMovedToggle(st);
         if (auto u = st.url.get().try_as<mux::FrameworkElement>()) {
             TrackArcPointer(u);
             if (st.hover && PointerLeftWindow(u)) st.hover = false;  // events can miss a leave
@@ -8468,7 +8702,10 @@ static void UpdateArcWinHeaders() {
             auto defs = header.ColumnDefinitions();
             int col = muxc::Grid::GetColumn(name);
             for (int i = 0; i < col && i < (int)defs.Size(); i++) colStart += defs.GetAt(i).ActualWidth();
-            double end = panel.Children().Size() && panel.ActualWidth() > 0 ? x + panel.ActualWidth() + 6 : 0;
+            bool anyShown = false;
+            for (auto const& c : panel.Children())
+                if (c.Visibility() == mux::Visibility::Visible) anyShown = true;
+            double end = anyShown && panel.ActualWidth() > 0 ? x + panel.ActualWidth() + 6 : 0;
             auto m = s->nameMargin;
             m.Left = (std::max)(m.Left, end - colStart);
             if (std::abs(name.Margin().Left - m.Left) > 0.5) name.Margin(m);
@@ -8666,6 +8903,7 @@ static void UpdateArcWindows() {
         // a URL in a new tab (Floating new tab bar), the strip keeps the current tab's controls until the
         // new tab has left its New Tab page: as in Arc, only the address then changes.
         if (!NewTabRelayActive()) AdoptActiveTab(b.st, false);
+        SyncMovedToggle(b.st);
         if (b.st.swapped) {
             b.st.swapped = false;
             auto right = FindByName(bar, L"diatweaksArcWinRight").try_as<muxc::Panel>();
@@ -9088,6 +9326,1000 @@ void Ui_OpenInNewTab(const std::wstring& text) {
     }
 }
 
+// ---------------------------------------------------------------- Arc-style address box ("lightbox")
+// Ported from the old custom build (custom-tweaks: ui_newtab.cpp). With Address box style = Arc, Dia's own
+// list under the address box is hidden and ours shows instead: the sites you visit most and your bookmarks,
+// matched to what you type and ranked by how often and how lately you went there (suggest.cpp, off the UI
+// thread). When what you type starts a site you use, that site comes first ("git" -> github.com); a search
+// with your engine and Ask Dia are always listed. Tab switches between search and chat (Ask Dia).
+// Up / Down move, Enter or a click opens the row: from
+// the Ctrl+T bar in a new tab, else in the tab you're on. A site search shortcut ("yt") and Tab (or the whole
+// shortcut and Space) search that site.
+//
+// The key hook runs on a thread of its own (llhook.h) and can't look at XAML: what it needs is kept in the
+// atomics below by the UI thread (LbSyncFlags), and every key it takes is checked again here when its
+// message arrives, and given back to Dia if the list has gone meanwhile.
+namespace wss = winrt::Windows::Storage::Streams;
+namespace muxmi = winrt::Microsoft::UI::Xaml::Media::Imaging;
+namespace muxi = winrt::Microsoft::UI::Xaml::Input;
+
+static std::atomic<bool> g_lbActive{false};    // our list is up, with rows, and its box has the focus
+static std::atomic<bool> g_lbFocused{false};   // the box our list belongs to has the focus
+static std::atomic<bool> g_lbInSite{false};    // site search mode
+static std::atomic<bool> g_lbBoxEmpty{true};
+static std::atomic<bool> g_lbShortcut{false}, g_lbShortcutExact{false};  // see t_lbShortcut
+static std::atomic<bool> g_lbTypedIsFor{false};  // the rows are for what's typed now
+static std::atomic<bool> g_lbChat{false};        // chat mode: Tab switches between it and search
+static const UINT WM_LB_MOVE = WM_APP + 0x3b3, WM_LB_ENTER = WM_APP + 0x3b4, WM_LB_SITE = WM_APP + 0x3b5,
+                  WM_LB_CHAT = WM_APP + 0x3b6;
+
+static bool LightboxWanted() {
+    return Engine_TweakValue(L"floatingBarStyle") == L"arc" &&
+           (Engine_TweakOn(L"floatingNewTab") || Engine_TweakOn(L"arcUrlBar"));
+}
+
+static std::wstring BoxText(const muxc::RichEditBox& box) {
+    winrt::hstring raw;
+    box.Document().GetText(winrt::Microsoft::UI::Text::TextGetOptions::None, raw);
+    std::wstring s(raw);
+    while (!s.empty() && iswspace(s.back())) s.pop_back();
+    return s;
+}
+
+static void AfterFrames(int frames, std::function<void()> fn) {
+    auto token = std::make_shared<winrt::event_token>();
+    auto left = std::make_shared<int>(frames);
+    *token = muxm::CompositionTarget::Rendering([token, left, fn](auto&&, auto&&) {
+        if (--*left > 0) return;
+        muxm::CompositionTarget::Rendering(*token);
+        try {
+            fn();
+        } catch (...) {
+        }
+    });
+}
+
+// The command bar (Dia's address box) this popover shows now, or null for another popover (the site menu,
+// ...). Dia shows each popover in the same layout, so a command bar it showed before can still be in there,
+// hidden: only one on show counts.
+static mux::FrameworkElement CommandBarIn(const mux::FrameworkElement& layout) {
+    auto bar = FindVisual(layout, [](const mux::DependencyObject& d) {
+                   auto fe = d.try_as<mux::FrameworkElement>();
+                   return fe && fe.Name() == L"CommandBarContainerRoot";
+               }).try_as<mux::FrameworkElement>();
+    if (!bar) return nullptr;
+    for (mux::DependencyObject d = bar; d && d != layout; d = muxm::VisualTreeHelper::GetParent(d)) {
+        auto el = d.try_as<mux::UIElement>();
+        if (el && el.Visibility() != mux::Visibility::Visible) return nullptr;
+        if (auto cp = d.try_as<muxc::ContentPresenter>(); cp && cp.Name() == L"ContentHost") {
+            auto content = cp.Content().try_as<mux::UIElement>();
+            if (!content) continue;
+            bool holds = false;
+            for (mux::DependencyObject x = bar; x && x != cp && !holds; x = muxm::VisualTreeHelper::GetParent(x)) holds = x == content;
+            if (!holds) return nullptr;
+        }
+    }
+    return bar;
+}
+
+static muxc::RichEditBox FocusedLightboxBox() {
+    auto f = FocusedQueryBox();
+    return f ? f.try_as<muxc::RichEditBox>() : nullptr;
+}
+
+// Dia's suggestion list belonging to a query box (in the same command bar).
+static muxc::ListView SuggestionsFor(const muxc::RichEditBox& box) {
+    for (mux::DependencyObject d = box; d; d = muxm::VisualTreeHelper::GetParent(d))
+        if (auto fe = d.try_as<mux::FrameworkElement>(); fe && fe.Name() == L"CommandBarContainerRoot") {
+            auto lv = FindVisual(fe, [](const mux::DependencyObject& x) {
+                auto f = x.try_as<mux::FrameworkElement>();
+                return f && f.Name() == L"SuggestionsListView";
+            });
+            return lv ? lv.try_as<muxc::ListView>() : nullptr;
+        }
+    return nullptr;
+}
+
+// Everything a suggestion row says (title, address, "Ask ..."), to find Dia's chat row.
+static void RowTextOf(const mux::DependencyObject& d, std::wstring& s) {
+    if (auto tb = d.try_as<muxc::TextBlock>(); tb && !tb.Text().empty()) {
+        if (!s.empty()) s += L" | ";
+        s += tb.Text();
+    }
+    for (int k = 0, n = muxm::VisualTreeHelper::GetChildrenCount(d); k < n; k++)
+        RowTextOf(muxm::VisualTreeHelper::GetChild(d, k), s);
+}
+static std::wstring RowText(const muxc::ListView& list, int i) {
+    std::wstring s;
+    if (auto item = list.ContainerFromIndex(i)) RowTextOf(item, s);
+    return s;
+}
+
+// Dia's own chat row ("Ask ...", "Chat ..."): what you typed is taken out first (Dia's search and history
+// rows repeat it, and "how to ask for a raise" mustn't make its search row the chat row).
+static bool IsChatRowText(std::wstring s, std::wstring typed) {
+    CharLowerBuffW(s.data(), (DWORD)s.size());
+    while (!typed.empty() && iswspace(typed.back())) typed.pop_back();
+    CharLowerBuffW(typed.data(), (DWORD)typed.size());
+    if (!typed.empty())
+        for (size_t at = s.find(typed); at != std::wstring::npos; at = s.find(typed, at)) s.erase(at, typed.size());
+    if (s.find_first_of(L"./") != std::wstring::npos) return false;  // a page ("Ask Ubuntu | askubuntu.com")
+    for (auto w : {L"ask", L"chat"}) {
+        size_t n = wcslen(w);
+        for (size_t at = s.find(w); at != std::wstring::npos; at = s.find(w, at + 1)) {
+            bool start = at == 0 || !iswalnum(s[at - 1]);
+            bool end = at + n >= s.size() || !iswalnum(s[at + n]);
+            if (start && end) return true;
+        }
+    }
+    return false;
+}
+
+static thread_local bool t_lbShowDia = false;  // Dia's list given its room (still unseen) to find its chat row
+static thread_local std::vector<Suggestion> t_lbItems;
+static thread_local int t_lbSel = 0;
+static thread_local std::wstring t_lbFor;  // the text the listed rows were found for
+static thread_local winrt::weak_ref<muxc::StackPanel> t_lbPanel;
+static thread_local winrt::weak_ref<muxc::RichEditBox> t_lbBox;
+static thread_local std::vector<winrt::weak_ref<muxc::RichEditBox>> t_lbHooked;
+static thread_local void* t_lbOpenLayout = nullptr;  // the popover showing, to notice it opening again
+static std::atomic<unsigned> g_lbGen{0};             // newest query; older answers are dropped
+static thread_local std::wstring t_lbPill;           // Dia's site search pill the rows were found with
+static thread_local bool t_lbShortcut = false;       // what the rows were found for is a site search shortcut
+static thread_local bool t_lbShortcutExact = false;  // and is the whole shortcut ("yt", not "youtube" for youtube.com)
+
+// What you typed, without an inline completion Dia may have added after it (selected, up to the end).
+static std::wstring TypedPart(const muxc::RichEditBox& box) {
+    if (!box) return {};
+    std::wstring s = BoxText(box);
+    auto sel = box.Document().Selection();
+    int a = sel.StartPosition(), b = sel.EndPosition();
+    if (b > a && a >= 0 && a < (int)s.size() && b >= (int)s.size()) s.resize(a);
+    return s;
+}
+
+static mux::FrameworkElement InputAreaOf(const mux::DependencyObject& from) {
+    for (mux::DependencyObject d = from; d; d = muxm::VisualTreeHelper::GetParent(d))
+        if (auto fe = d.try_as<mux::FrameworkElement>(); fe && fe.Name() == L"QueryInputArea") return fe;
+    return nullptr;
+}
+
+// The pill Dia puts in the box after a site search shortcut and Tab or Space ("YouTube"): its text, or empty.
+static std::wstring PillLabel() {
+    auto box = t_lbBox.get();
+    auto area = box ? InputAreaOf(box) : nullptr;
+    if (!area) return {};
+    auto pill = FindByName(area, L"PillOverlay");
+    if (!pill || pill.Visibility() != mux::Visibility::Visible) return {};
+    std::wstring label;
+    FindVisual(pill, [&](const mux::DependencyObject& d) {
+        if (auto tb = d.try_as<muxc::TextBlock>())
+            if (!tb.Text().empty() && tb.ActualWidth() > 0 && ShownOnScreen(tb))
+                label += (label.empty() ? L"" : L" ") + std::wstring(tb.Text());
+        return false;
+    });
+    return label;
+}
+
+// Site search mode, Arc's way: a shortcut ("yt") and Space or Tab, and what you type next searches that site.
+// The shortcut leaves the box, the search icon becomes the site's and the box says "Search YouTube";
+// Backspace in the empty box (or Esc) goes back to a plain search.
+static thread_local SiteSearchInfo t_lbShortcutSite;                     // the site the typed shortcut names
+static thread_local wss::IRandomAccessStream t_lbShortcutIcon{nullptr};  // and its icon
+static thread_local SiteSearchInfo t_lbSite;                             // the mode's site (no keyword: off)
+static thread_local wss::IRandomAccessStream t_lbSiteIcon{nullptr};
+static thread_local std::wstring t_lbForSite;  // the mode's site the rows were found in
+static thread_local winrt::weak_ref<muxc::RichEditBox> t_lbPlaceholderBox;
+static thread_local winrt::hstring t_lbPlaceholder;  // the box's own, to put back
+
+static bool InSiteMode() { return !t_lbSite.keyword.empty(); }
+
+// Chat mode (Tab): one row, "Ask Dia" about what's typed; Enter starts the chat. Tab again (or Esc, or
+// Backspace in the empty box) goes back to search.
+static thread_local bool t_lbChat = false;
+static thread_local bool t_lbForChat = false;  // the listed rows were found in chat mode
+
+// Our list is up and the box has the focus: the keys that move and open are ours.
+static bool LightboxActive() {
+    auto panel = t_lbPanel.get();
+    auto box = t_lbBox.get();
+    return panel && box && !t_lbItems.empty() && panel.Visibility() == mux::Visibility::Visible && ShownOnScreen(panel) &&
+           FocusedLightboxBox() == box;
+}
+
+// What the key hook goes by (see above). Called whenever any of it may have changed.
+static void LbSyncFlags() {
+    auto box = t_lbBox.get();
+    bool focused = box && LightboxWanted() && FocusedLightboxBox() == box;
+    g_lbFocused = focused;
+    g_lbActive = focused && LightboxActive();
+    g_lbInSite = InSiteMode();
+    g_lbChat = t_lbChat;
+    g_lbBoxEmpty = !box || BoxText(box).empty();
+    g_lbShortcut = t_lbShortcut;
+    g_lbShortcutExact = t_lbShortcutExact;
+    g_lbTypedIsFor = box && TypedPart(box) == t_lbFor;
+}
+
+static void SiteModeIndicator() {
+    auto box = t_lbBox.get();
+    if (!box) return;
+    auto area = InputAreaOf(box).try_as<muxc::Panel>();
+    if (!area) return;
+    auto icon = FindByName(area, L"QueryIcon");
+    auto img = FindByName(area, L"diatweaksSiteIcon").try_as<muxc::Image>();
+    bool on = InSiteMode() && t_lbSiteIcon;
+    if (on && icon) {
+        if (!img) {
+            img = muxc::Image();
+            img.Name(L"diatweaksSiteIcon");
+            img.Width(16);
+            img.Height(16);
+            muxc::Grid::SetRow(img, muxc::Grid::GetRow(icon));
+            muxc::Grid::SetColumn(img, muxc::Grid::GetColumn(icon));
+            img.HorizontalAlignment(icon.HorizontalAlignment());
+            img.VerticalAlignment(mux::VerticalAlignment::Center);
+            img.Margin(icon.Margin());
+            img.IsHitTestVisible(false);
+            area.Children().Append(img);
+        }
+        muxmi::BitmapImage bi;
+        bi.DecodePixelWidth(32);
+        try {
+            t_lbSiteIcon.Seek(0);
+            bi.SetSource(t_lbSiteIcon);
+        } catch (...) {
+        }
+        img.Source(bi);
+        img.Visibility(mux::Visibility::Visible);
+        icon.Opacity(0);
+    } else {
+        if (img) img.Visibility(mux::Visibility::Collapsed);
+        if (icon && icon.Opacity() == 0 && !t_lbChat) icon.Opacity(1);
+    }
+    // Chat mode: a speech bubble where the search icon is.
+    auto bubble = FindByName(area, L"diatweaksChatIcon").try_as<muxc::FontIcon>();
+    if (t_lbChat && icon) {
+        if (!bubble) {
+            bubble = muxc::FontIcon();
+            bubble.Name(L"diatweaksChatIcon");
+            bubble.FontFamily(muxm::FontFamily(L"Segoe Fluent Icons, Segoe MDL2 Assets"));
+            bubble.Glyph(L"\xE8BD");
+            bubble.FontSize(16);
+            muxc::Grid::SetRow(bubble, muxc::Grid::GetRow(icon));
+            muxc::Grid::SetColumn(bubble, muxc::Grid::GetColumn(icon));
+            bubble.HorizontalAlignment(icon.HorizontalAlignment());
+            bubble.VerticalAlignment(mux::VerticalAlignment::Center);
+            bubble.Margin(icon.Margin());
+            bubble.IsHitTestVisible(false);
+            area.Children().Append(bubble);
+        }
+        bubble.Foreground(box.Foreground());
+        bubble.Visibility(mux::Visibility::Visible);
+        icon.Opacity(0);
+    } else if (bubble) {
+        bubble.Visibility(mux::Visibility::Collapsed);
+        if (icon && icon.Opacity() == 0 && !(InSiteMode() && t_lbSiteIcon)) icon.Opacity(1);
+    }
+    // The box's hint: "Search YouTube" / "Ask Dia…" in the modes, Dia's own otherwise.
+    if (InSiteMode() || t_lbChat) {
+        if (t_lbPlaceholderBox.get() != box) t_lbPlaceholderBox = winrt::make_weak(box), t_lbPlaceholder = box.PlaceholderText();
+        box.PlaceholderText(t_lbChat ? std::wstring(L"Ask Dia\x2026") : L"Search " + t_lbSite.name);
+    } else if (t_lbPlaceholderBox.get() == box) {
+        box.PlaceholderText(t_lbPlaceholder);
+        t_lbPlaceholderBox = nullptr;
+    }
+}
+
+static void LightboxRefresh(bool recheck = true);
+
+// Into the mode for the shortcut the rows were found for; what's after the shortcut stays in the box.
+static void SiteModeEnter() {
+    auto box = t_lbBox.get();
+    if (!box || t_lbShortcutSite.keyword.empty()) return;
+    std::wstring text = TypedPart(box), rest;
+    if (auto sp = text.find(L' '); sp != std::wstring::npos) rest = text.substr(sp + 1);
+    t_lbSite = t_lbShortcutSite;
+    t_lbSiteIcon = t_lbShortcutIcon;
+    Log("lightbox: searching %ls ('%ls')", t_lbSite.name.c_str(), t_lbSite.keyword.c_str());
+    box.Document().SetText(winrt::Microsoft::UI::Text::TextSetOptions::None, rest);
+    box.Document().Selection().SetRange((int)rest.size(), (int)rest.size());
+    SiteModeIndicator();
+    LightboxRefresh(false);
+    LbSyncFlags();
+}
+
+static void SiteModeExit(bool refresh = true) {
+    if (!InSiteMode()) return;
+    t_lbSite = {};
+    t_lbSiteIcon = nullptr;
+    SiteModeIndicator();
+    if (refresh) LightboxRefresh(false);
+    LbSyncFlags();
+}
+
+// Tab: search <-> chat (from site search mode, Tab goes to chat too). What's typed stays.
+static void ChatModeSet(bool on, bool refresh = true) {
+    if (on && InSiteMode()) t_lbSite = {}, t_lbSiteIcon = nullptr;
+    if (t_lbChat == on) return;
+    t_lbChat = on;
+    Log("lightbox: %s", on ? "chat" : "search");
+    SiteModeIndicator();
+    if (refresh) LightboxRefresh(false);
+    LbSyncFlags();
+}
+
+static winrt::Windows::UI::Color LbInk() {
+    if (auto box = t_lbBox.get())
+        if (auto b = box.Foreground().try_as<muxm::SolidColorBrush>()) return b.Color();
+    return Rgba(255, 255, 255);
+}
+
+static winrt::Windows::UI::Color WithAlpha(winrt::Windows::UI::Color c, uint8_t a) { return {a, c.R, c.G, c.B}; }
+
+static std::wstring PrettyUrl(std::wstring u) {
+    for (auto p : {L"https://", L"http://"})
+        if (u.rfind(p, 0) == 0) u = u.substr(wcslen(p));
+    if (u.rfind(L"www.", 0) == 0) u = u.substr(4);
+    if (!u.empty() && u.back() == L'/') u.pop_back();
+    return u;
+}
+
+static void LightboxMark() {
+    auto panel = t_lbPanel.get();
+    if (!panel) return;
+    auto ink = LbInk();
+    for (uint32_t i = 0; i < panel.Children().Size(); i++)
+        if (auto row = panel.Children().GetAt(i).try_as<muxc::Grid>())
+            row.Background(muxm::SolidColorBrush((int)i == t_lbSel ? WithAlpha(ink, 0x1a) : Rgba(0, 0, 0, 0)));
+}
+
+static void LightboxActivate(int i);
+static const wchar_t kChatGlyph[] = {0xE8BD, 0};  // a speech bubble (Segoe Fluent Icons "Message")
+
+static mux::UIElement LightboxRow(int i, const Suggestion& s, const wss::IRandomAccessStream& icon) {
+    auto ink = LbInk();
+    muxc::Grid row;
+    row.Height(44);  // daypatch's row, list inset and corner
+    row.CornerRadius({10, 10, 10, 10});
+    row.Padding({12, 0, 14, 0});
+    row.Background(muxm::SolidColorBrush(Rgba(0, 0, 0, 0)));
+    muxc::ColumnDefinition c0, c1;
+    c0.Width(mux::GridLengthHelper::FromPixels(36));
+    c1.Width(mux::GridLengthHelper::FromValueAndType(1, mux::GridUnitType::Star));
+    row.ColumnDefinitions().Append(c0);
+    row.ColumnDefinitions().Append(c1);
+    muxc::Border tile;
+    tile.Width(20);
+    tile.Height(20);
+    tile.HorizontalAlignment(mux::HorizontalAlignment::Left);
+    tile.VerticalAlignment(mux::VerticalAlignment::Center);
+    if (icon) {
+        muxmi::BitmapImage bi;
+        bi.DecodePixelWidth(40);
+        try {
+            icon.Seek(0);
+            bi.SetSource(icon);
+        } catch (...) {
+        }
+        muxc::Image img;
+        img.Source(bi);
+        img.Width(20);
+        img.Height(20);
+        img.HorizontalAlignment(mux::HorizontalAlignment::Center);
+        img.VerticalAlignment(mux::VerticalAlignment::Center);
+        tile.Child(img);
+    } else {
+        muxc::FontIcon fi;
+        fi.FontFamily(muxm::FontFamily(L"Segoe Fluent Icons, Segoe MDL2 Assets"));
+        // Chat: a speech bubble; search: a magnifier; bookmark: a star; else: a globe.
+        fi.Glyph(s.kind == SuggestKind::Chat ? kChatGlyph : s.kind == SuggestKind::Search ? L"\xE721"
+                                                    : s.kind == SuggestKind::Bookmark   ? L"\xE734"
+                                                                                        : L"\xE774");
+        fi.FontSize(15);
+        fi.Foreground(muxm::SolidColorBrush(WithAlpha(ink, 0xb0)));
+        fi.HorizontalAlignment(mux::HorizontalAlignment::Center);
+        fi.VerticalAlignment(mux::VerticalAlignment::Center);
+        tile.Child(fi);
+    }
+    row.Children().Append(tile);
+    muxc::TextBlock tb;
+    tb.FontSize(14);
+    tb.TextTrimming(mux::TextTrimming::CharacterEllipsis);
+    tb.TextWrapping(mux::TextWrapping::NoWrap);
+    tb.VerticalAlignment(mux::VerticalAlignment::Center);
+    tb.Foreground(muxm::SolidColorBrush(ink));
+    winrt::Microsoft::UI::Xaml::Documents::Run title, detail;
+    title.Text(s.title);
+    tb.Inlines().Append(title);
+    std::wstring d = s.kind == SuggestKind::History || s.kind == SuggestKind::Bookmark ? PrettyUrl(s.detail) : s.detail;
+    if (!d.empty()) {
+        detail.Text(L"  \x2014  " + d);
+        detail.Foreground(muxm::SolidColorBrush(WithAlpha(ink, 0x94)));
+        tb.Inlines().Append(detail);
+    }
+    muxc::Grid::SetColumn(tb, 1);
+    row.Children().Append(tb);
+    // Selected by the mouse only when it moves: the list coming up under a resting cursor picks nothing.
+    row.PointerMoved([i](auto&&, muxi::PointerRoutedEventArgs const& e) {
+        static thread_local wf::Point last{-1, -1};
+        auto p = e.GetCurrentPoint(nullptr).Position();
+        bool moved = last.X >= 0 && (p.X != last.X || p.Y != last.Y);
+        last = p;
+        if (moved && t_lbSel != i) t_lbSel = i, LightboxMark();
+    });
+    row.PointerPressed([i](auto&&, muxi::PointerRoutedEventArgs const& e) {
+        e.Handled(true);
+        LightboxActivate(i);
+    });
+    return row;
+}
+
+// What a lookup found, for the rows and for the shortcut in what's typed.
+struct LbFound {
+    std::wstring text, pill, site;  // site: the site search mode's shortcut the rows were found in
+    std::vector<Suggestion> rows;
+    std::vector<wss::IRandomAccessStream> icons;
+    bool shortcut = false, exact = false;  // what's typed names a site search (exact: its whole shortcut)
+    bool chat = false;                     // found in chat mode
+    SiteSearchInfo shortcutSite;
+    wss::IRandomAccessStream shortcutIcon{nullptr};
+};
+
+static void LightboxShow(const LbFound& f) {
+    auto panel = t_lbPanel.get();
+    if (!panel) return;
+    t_lbItems = f.rows;
+    t_lbFor = f.text;
+    t_lbPill = f.pill;
+    t_lbForSite = f.site;
+    t_lbForChat = f.chat;
+    t_lbShortcut = f.shortcut;
+    t_lbShortcutExact = f.exact;
+    t_lbShortcutSite = f.shortcutSite;
+    t_lbShortcutIcon = f.shortcutIcon;
+    t_lbSel = f.text.empty() && !InNewTabMode() && !InSiteMode() && !f.chat ? -1 : 0;  // the address as it is: no row until you move
+    panel.Children().Clear();
+    for (size_t i = 0; i < f.rows.size(); i++)
+        panel.Children().Append(LightboxRow((int)i, f.rows[i], i < f.icons.size() ? f.icons[i] : nullptr));
+    panel.Visibility(f.rows.empty() ? mux::Visibility::Collapsed : mux::Visibility::Visible);
+    // A hairline under the input and room around the rows, only while there are rows.
+    if (auto host = muxm::VisualTreeHelper::GetParent(panel).try_as<muxc::Border>()) {
+        double pad = f.rows.empty() ? 0 : 8;
+        host.BorderThickness({0, f.rows.empty() ? 0.0 : 1.0, 0, 0});
+        host.BorderBrush(muxm::SolidColorBrush(WithAlpha(LbInk(), 0x26)));
+        host.Padding({pad, pad, pad, pad});
+        panel.Spacing(0);
+    }
+    LightboxMark();
+    LbSyncFlags();
+}
+
+static wss::IRandomAccessStream IconStream(const std::wstring& url) {
+    auto bytes = Suggest_Favicon(url);
+    if (bytes.empty()) return nullptr;
+    wss::InMemoryRandomAccessStream s;
+    wss::DataWriter w(s);
+    w.WriteBytes(bytes);
+    w.StoreAsync().get();
+    w.DetachStream();
+    s.Seek(0);
+    return s;
+}
+
+// Look up rows for what's in the box now. With nothing typed: your most visited sites (for Ctrl+L / the
+// address field with no row selected, so Enter on the address as it is still goes to Dia).
+// In site search mode, or with Dia's own site search pill in the box: one row, what's typed searched there.
+static void LightboxRefresh(bool recheck) {
+    auto box = t_lbBox.get();
+    if (!box || !t_lbPanel.get()) return;
+    std::wstring text = TypedPart(box), pill = InSiteMode() ? L"" : PillLabel();
+    LbSyncFlags();
+    // Dia's pill comes in a frame or two after Dia takes the shortcut out of the text: look again then.
+    if (recheck && !InSiteMode() && !t_lbChat && pill.empty() && text.size() <= 1) AfterFrames(3, [] { LightboxRefresh(false); });
+    if (text == t_lbFor && pill == t_lbPill && t_lbSite.keyword == t_lbForSite && t_lbChat == t_lbForChat &&
+        (!t_lbItems.empty() || !pill.empty()))
+        return;
+    if (t_lbChat) {  // chat mode: one row, nothing to look up
+        ++g_lbGen;
+        LbFound f;
+        f.text = text;
+        f.chat = true;
+        Suggestion chat;
+        chat.kind = SuggestKind::Chat;
+        chat.title = text.empty() ? L"Ask Dia anything" : text;
+        chat.detail = text.empty() ? L"Tab: back to search" : L"Ask Dia";
+        f.rows.push_back(chat);
+        f.icons.push_back(nullptr);
+        LightboxShow(f);
+        return;
+    }
+    unsigned gen = ++g_lbGen;
+    auto dq = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
+    std::thread([gen, text, pill, site = t_lbSite, dq] {
+        if (gen != g_lbGen) return;  // typed on since
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        LbFound f;
+        f.text = text;
+        f.pill = pill;
+        f.site = site.keyword;
+        try {
+            if (!site.keyword.empty() || !pill.empty()) {
+                Suggestion s;
+                s.kind = SuggestKind::Site;  // with the site's icon
+                if (!site.keyword.empty()) {
+                    s.url = Suggest_SiteSearchFor(site, text);
+                    s.title = text.empty() ? site.name : text;
+                    s.detail = text.empty() ? PrettyUrl(s.url) : L"Search " + site.name;
+                } else if (!text.empty()) {
+                    s.url = Suggest_SiteSearchUrl(pill, text, &s.detail);
+                    s.title = text;
+                    s.detail = L"Search " + s.detail;
+                }
+                if (!s.url.empty()) f.rows.push_back(s);
+            } else {
+                f.rows = Suggest_Query(text, 5);
+                // Last, as in Dia's own list: a chat with Dia about what's typed.
+                if (std::any_of(text.begin(), text.end(), [](wchar_t c) { return !iswspace(c); })) {
+                    Suggestion chat;
+                    chat.kind = SuggestKind::Chat;
+                    chat.title = text;
+                    chat.detail = L"Ask Dia";
+                    f.rows.push_back(chat);
+                }
+                if ((f.shortcut = Suggest_Shortcut(text, &f.shortcutSite))) {
+                    std::wstring t = text;
+                    while (!t.empty() && t.back() == L' ') t.pop_back();
+                    CharLowerBuffW(t.data(), (DWORD)t.size());
+                    f.exact = t == f.shortcutSite.keyword;
+                    f.shortcutIcon = IconStream(Suggest_SiteSearchFor(f.shortcutSite, L""));
+                }
+            }
+            for (auto& r : f.rows)
+                f.icons.push_back(r.kind != SuggestKind::Search && r.kind != SuggestKind::Chat && gen == g_lbGen ? IconStream(r.url) : nullptr);
+        } catch (...) {
+            Log("lightbox: looking up '%ls' failed", text.c_str());
+        }
+        if (gen != g_lbGen) return;
+        dq.TryEnqueue([gen, f = std::move(f)] {
+            try {
+                if (gen == g_lbGen) LightboxShow(f);
+            } catch (...) {
+            }
+        });
+    }).detach();
+}
+
+// The Arc look on Dia's own bar: a tall input with large text, rounder corners, a hairline over the list.
+// Each value Dia had is kept, so the Dia look puts them all back.
+struct ArcLookSaved {
+    winrt::weak_ref<mux::DependencyObject> el;
+    mux::DependencyProperty dp{nullptr};
+    wf::IInspectable old{nullptr};
+};
+static thread_local std::vector<ArcLookSaved> t_arcLookSaved;
+
+// The same value, for the kinds the Arc look sets (a new brush of the same color counts as the same).
+static bool SameValue(const wf::IInspectable& a, const wf::IInspectable& b) {
+    if (a == b) return true;
+    if (!a || !b) return false;
+    if (auto x = a.try_as<muxm::SolidColorBrush>()) {
+        auto y = b.try_as<muxm::SolidColorBrush>();
+        return y && x.Color() == y.Color() && x.Opacity() == y.Opacity();
+    }
+    auto same = [&]<typename T>(T*) -> std::optional<bool> {
+        auto x = a.try_as<wf::IReference<T>>();
+        auto y = b.try_as<wf::IReference<T>>();
+        if (!x || !y) return std::nullopt;
+        return x.Value() == y.Value();
+    };
+    for (auto r : {same((double*)nullptr), same((bool*)nullptr), same((mux::Thickness*)nullptr), same((mux::CornerRadius*)nullptr),
+                   same((mux::VerticalAlignment*)nullptr), same((mux::GridLength*)nullptr)})
+        if (r) return *r;
+    return false;
+}
+
+static void ArcLookSet(const mux::DependencyObject& el, const mux::DependencyProperty& dp, const wf::IInspectable& v) {
+    if (!el) return;
+    bool saved = false;
+    for (auto& s : t_arcLookSaved)
+        if (s.dp == dp && s.el.get() == el) saved = true;  // Dia's value already kept
+    if (!saved) t_arcLookSaved.push_back({winrt::make_weak(el), dp, el.ReadLocalValue(dp)});
+    // Set again whenever Dia has put its own back.
+    if (!SameValue(el.ReadLocalValue(dp), v)) el.SetValue(dp, v);
+}
+
+static void ArcLookRestore() {
+    for (auto& s : t_arcLookSaved)
+        if (auto el = s.el.get()) {
+            if (s.old == mux::DependencyProperty::UnsetValue()) el.ClearValue(s.dp);
+            else el.SetValue(s.dp, s.old);
+        }
+    t_arcLookSaved.clear();
+}
+
+// Only what the Arc look changed inside this layout (it shows another popover now).
+static void ArcLookRestoreIn(const mux::FrameworkElement& layout) {
+    if (t_arcLookSaved.empty()) return;
+    auto inside = [&](mux::DependencyObject d) {
+        for (; d; d = muxm::VisualTreeHelper::GetParent(d))
+            if (d == layout) return true;
+        return false;
+    };
+    std::erase_if(t_arcLookSaved, [&](const ArcLookSaved& s) {
+        auto el = s.el.get();
+        if (!el) return true;
+        // Row definitions aren't in the visual tree: they go with the grid they belong to, a command bar's.
+        if (!el.try_as<mux::UIElement>()) return false;
+        if (!inside(el)) return false;
+        if (s.old == mux::DependencyProperty::UnsetValue()) el.ClearValue(s.dp);
+        else el.SetValue(s.dp, s.old);
+        return true;
+    });
+}
+
+static void ArcLook(const mux::FrameworkElement& layout, const mux::FrameworkElement& bar) {
+    std::erase_if(t_arcLookSaved, [](auto& s) { return !s.el.get(); });
+    auto ink = LbInk();
+    auto radius = box_value(mux::CornerRadius{12, 12, 12, 12});
+    if (auto card = FindByName(layout, L"PopoverCard")) {
+        ArcLookSet(card, muxc::Border::CornerRadiusProperty(), radius);
+        ArcLookSet(card, muxc::Border::BorderThicknessProperty(), box_value(mux::Thickness{1, 1, 1, 1}));
+        ArcLookSet(card, muxc::Border::BorderBrushProperty(), muxm::SolidColorBrush(WithAlpha(ink, 0x40)));
+    }
+    if (auto card = FindByName(bar, L"CommandBarCard")) {
+        ArcLookSet(card, muxc::Border::CornerRadiusProperty(), radius);
+        ArcLookSet(card, muxc::Border::PaddingProperty(), box_value(mux::Thickness{0, 0, 0, 0}));
+    }
+    if (auto grid = FindByName(bar, L"CommandBarContentGrid").try_as<muxc::Grid>()) {
+        ArcLookSet(grid, mux::FrameworkElement::MinHeightProperty(), box_value(0.0));
+        ArcLookSet(grid, muxc::Grid::RowSpacingProperty(), box_value(0.0));
+        // Dia's rows keep room of their own for the parts hidden below: every row sizes to what it holds.
+        for (auto const& r : grid.RowDefinitions()) {
+            ArcLookSet(r, muxc::RowDefinition::HeightProperty(), box_value(mux::GridLengthHelper::Auto()));
+            ArcLookSet(r, muxc::RowDefinition::MinHeightProperty(), box_value(0.0));
+        }
+        // Only the input and our list take room: everything else of Dia's under the input (attachments,
+        // the toolbar strip, ...) is sized to nothing, so no empty band is left under the rows.
+        for (auto const& c : grid.Children()) {
+            auto fe = c.try_as<mux::FrameworkElement>();
+            if (!fe || fe.Name() == L"InputContent" || fe.Name() == L"diatweaksLightbox") continue;
+            ArcLookSet(fe, mux::FrameworkElement::MaxHeightProperty(), box_value(0.0));
+            ArcLookSet(fe, mux::FrameworkElement::MarginProperty(), box_value(mux::Thickness{0, 0, 0, 0}));
+            ArcLookSet(fe, mux::UIElement::IsHitTestVisibleProperty(), box_value(false));
+        }
+    }
+    if (auto usage = FindByName(bar, L"ChatUsageCard")) ArcLookSet(usage, mux::FrameworkElement::MaxHeightProperty(), box_value(0.0));
+    if (auto input = FindByName(bar, L"QueryInputArea")) {
+        ArcLookSet(input, mux::FrameworkElement::MinHeightProperty(), box_value(48.0));
+        ArcLookSet(input, muxc::Grid::PaddingProperty(), box_value(mux::Thickness{18, 0, 16, 0}));
+    }
+    for (auto name : {L"QueryIcon", L"QueryIconImage", L"QueryChatIconHost"})
+        if (auto icon = FindByName(bar, name)) {
+            ArcLookSet(icon, mux::FrameworkElement::VerticalAlignmentProperty(), box_value(mux::VerticalAlignment::Center));
+            ArcLookSet(icon, mux::FrameworkElement::MarginProperty(), box_value(mux::Thickness{0, 0, 10, 0}));
+        }
+    // Not in Arc's bar: the clear button. Sized to nothing rather than collapsed, as Dia shows and hides it.
+    if (auto clear = FindByName(bar, L"QueryClearButton")) {
+        ArcLookSet(clear, mux::FrameworkElement::MaxWidthProperty(), box_value(0.0));
+        ArcLookSet(clear, mux::UIElement::OpacityProperty(), box_value(0.0));
+        ArcLookSet(clear, mux::UIElement::IsHitTestVisibleProperty(), box_value(false));
+    }
+    if (auto box = FindByName(bar, L"QueryTextBox")) {
+        ArcLookSet(box, muxc::Control::FontSizeProperty(), box_value(15.0));
+        // The text in the middle of the input, level with the icon (the box's template keeps it at least
+        // 32px tall with the text at the top of that).
+        ArcLookSet(box, mux::FrameworkElement::MinHeightProperty(), box_value(0.0));
+        if (auto border = FindByName(box, L"BorderElement")) ArcLookSet(border, mux::FrameworkElement::MinHeightProperty(), box_value(0.0));
+        for (mux::DependencyObject d = box; d; d = muxm::VisualTreeHelper::GetParent(d)) {
+            auto fe = d.try_as<mux::FrameworkElement>();
+            if (!fe || fe.Name() == L"QueryInputArea") break;
+            ArcLookSet(fe, mux::FrameworkElement::VerticalAlignmentProperty(), box_value(mux::VerticalAlignment::Center));
+        }
+        // On the first open Dia builds the input's icon, and sets its own alignment on it, after this has
+        // run: the look goes on again a few frames in.
+        static thread_local void* checkedFor = nullptr;
+        if (checkedFor != winrt::get_abi(layout)) {
+            checkedFor = winrt::get_abi(layout);
+            auto wbar = winrt::make_weak(bar);
+            auto wl = winrt::make_weak(layout);
+            for (int f : {2, 6, 12})
+                AfterFrames(f, [wl, wbar] {
+                    auto l = wl.get();
+                    auto b = wbar.get();
+                    if (l && b && l.Visibility() == mux::Visibility::Visible && LightboxWanted() && CommandBarIn(l) == b) ArcLook(l, b);
+                });
+        }
+    }
+}
+
+// Our list in place of Dia's, in the bar's content grid (or Dia's list back when it isn't wanted).
+static void LightboxAttach(const mux::FrameworkElement& layout, const mux::FrameworkElement& bar) {
+    auto sugg = FindByName(bar, L"SuggestionsContent");
+    auto grid = sugg ? muxm::VisualTreeHelper::GetParent(sugg).try_as<muxc::Grid>() : nullptr;
+    if (!grid) {
+        static thread_local int warned = 0;
+        if (LightboxWanted() && warned++ < 3) Log("lightbox: no SuggestionsContent in Dia's address box");
+        return;
+    }
+    muxc::Border host{nullptr};
+    for (auto const& c : grid.Children())
+        if (auto b = c.try_as<muxc::Border>(); b && b.Name() == L"diatweaksLightbox") host = b;
+    if (!LightboxWanted()) {
+        if (host) {
+            uint32_t i;
+            if (grid.Children().IndexOf(host, i)) grid.Children().RemoveAt(i);
+            sugg.MaxHeight(std::numeric_limits<double>::infinity());
+            sugg.Opacity(1);
+            sugg.IsHitTestVisible(true);
+            Log("lightbox: Dia's suggestions back");
+        }
+        if (!t_arcLookSaved.empty()) ArcLookRestore();
+        t_lbPanel = nullptr;
+        LbSyncFlags();
+        return;
+    }
+    // Hidden by size, not Visibility: Dia sets that itself as its list fills and empties.
+    if (!t_lbShowDia && sugg.MaxHeight() != 0) sugg.MaxHeight(0), sugg.Opacity(0), sugg.IsHitTestVisible(false);
+    if (!host) {
+        host = muxc::Border();
+        host.Name(L"diatweaksLightbox");
+        muxc::Grid::SetRow(host, muxc::Grid::GetRow(sugg));
+        muxc::Grid::SetColumn(host, muxc::Grid::GetColumn(sugg));
+        muxc::Grid::SetColumnSpan(host, muxc::Grid::GetColumnSpan(sugg));
+        muxc::StackPanel panel;
+        panel.Visibility(mux::Visibility::Collapsed);
+        host.Child(panel);
+        grid.Children().Append(host);
+        Log("lightbox: Arc-style suggestions in place");
+    }
+    t_lbPanel = winrt::make_weak(host.Child().as<muxc::StackPanel>());
+    auto box = FindByName(bar, L"QueryTextBox").try_as<muxc::RichEditBox>();
+    if (!box) return;
+    t_lbBox = winrt::make_weak(box);
+    ArcLook(layout, bar);
+    std::erase_if(t_lbHooked, [](auto& w) { return !w.get(); });
+    if (std::none_of(t_lbHooked.begin(), t_lbHooked.end(), [&](auto& w) { return w.get() == box; })) {
+        t_lbHooked.push_back(winrt::make_weak(box));
+        box.TextChanged([](auto&&, auto&&) {
+            try {
+                if (LightboxWanted()) LightboxRefresh();
+            } catch (...) {
+            }
+        });
+        box.GotFocus([](auto&&, auto&&) {
+            try {
+                LbSyncFlags();
+            } catch (...) {
+            }
+        });
+        box.LostFocus([](auto&&, auto&&) {
+            try {
+                LbSyncFlags();
+            } catch (...) {
+            }
+        });
+        box.SelectionChanged([](auto&&, auto&&) {
+            try {
+                LbSyncFlags();
+            } catch (...) {
+            }
+        });
+    }
+    if (t_lbOpenLayout != winrt::get_abi(layout)) {  // just opened: nothing from last time stays listed
+        t_lbOpenLayout = winrt::get_abi(layout);
+        t_lbSite = {};
+        t_lbSiteIcon = nullptr;
+        if (t_lbChat) t_lbChat = false, SiteModeIndicator();
+        t_lbPlaceholderBox = nullptr;
+        t_lbItems.clear();
+        t_lbFor.clear();
+        LightboxShow(LbFound{});
+        LightboxRefresh();
+    }
+    LbSyncFlags();
+}
+
+static void LightboxClosed(const mux::FrameworkElement& layout) {
+    if (t_lbOpenLayout == winrt::get_abi(layout)) {
+        t_lbOpenLayout = nullptr;
+        SiteModeExit(false);
+        ChatModeSet(false, false);
+        g_lbActive = false;
+        g_lbFocused = false;
+        g_lbChat = false;
+    }
+}
+
+static void LightboxMove(int delta) {
+    int n = (int)t_lbItems.size();
+    if (!n) return;
+    t_lbSel = t_lbSel < 0 ? (delta > 0 ? 0 : n - 1) : ((t_lbSel + delta) % n + n) % n;
+    LightboxMark();
+}
+
+// The chat row: Dia's own chat row is picked and Enter pressed, so Dia starts the chat as it does from its
+// own list. Its list is hidden by size, which leaves its rows unbuilt: it gets its room back for the few
+// frames it takes to find the row. The box is see-through meanwhile, and closes on the Enter anyway.
+static void ChatHere(const muxc::RichEditBox& box) {
+    t_newTabMode = false;  // (Dia starts the chat itself: no relay into a new tab)
+    g_arcEnterSubmits = false;
+    mux::FrameworkElement sugg{nullptr}, layout{nullptr};
+    for (mux::DependencyObject d = box; d && !layout; d = muxm::VisualTreeHelper::GetParent(d))
+        if (auto fe = d.try_as<mux::FrameworkElement>()) {
+            if (fe.Name() == L"CommandBarContainerRoot") sugg = FindByName(fe, L"SuggestionsContent");
+            if (fe.Name() == L"PopoverLayoutRoot") layout = fe;
+        }
+    if (!sugg) return SendKeys({{VK_RETURN, true}, {VK_RETURN, false}});
+    t_lbShowDia = true;
+    double opacity = layout ? layout.Opacity() : 1;
+    if (layout) layout.Opacity(0);
+    sugg.MaxHeight(std::numeric_limits<double>::infinity());
+    auto wb = winrt::make_weak(box);
+    auto ws = winrt::make_weak(sugg);
+    auto wl = layout ? winrt::make_weak(layout) : winrt::weak_ref<mux::FrameworkElement>{};
+    auto typed = TypedPart(box);
+    auto tries = std::make_shared<int>(0);
+    auto step = std::make_shared<std::function<void()>>();
+    std::weak_ptr<std::function<void()>> self = step;  // (held by the waiting frame callback only)
+    *step = [wb, ws, wl, typed, opacity, tries, self] {
+        auto box = wb.get();
+        auto sugg = ws.get();
+        auto list = box ? SuggestionsFor(box) : nullptr;
+        int at = -1, n = list ? (int)list.Items().Size() : 0;
+        for (int i = 0; i < n && at < 0; i++)
+            if (IsChatRowText(RowText(list, i), typed)) at = i;
+        if (at < 0 && ++*tries < 12 && box && FocusedLightboxBox() == box)
+            if (auto s = self.lock()) return AfterFrames(2, [s] { (*s)(); });  // look again
+        t_lbShowDia = false;
+        if (sugg) sugg.MaxHeight(0);
+        AfterFrames(at < 0 ? 1 : 12, [wl, opacity] {
+            if (auto l = wl.get()) l.Opacity(opacity);
+        });
+        if (!box || FocusedLightboxBox() != box) return;  // closed meanwhile
+        if (at < 0) {
+            Log("chat: Dia's chat row not found among %d, Dia takes what's in the box", n);
+            return SendKeys({{VK_RETURN, true}, {VK_RETURN, false}});
+        }
+        int from = (std::max)(0, list.SelectedIndex());
+        Log("chat: Dia's row %d", at);
+        for (int i = from; i != at; i += at > from ? 1 : -1)
+            SendKeys({{(WORD)(at > from ? VK_DOWN : VK_UP), true}, {(WORD)(at > from ? VK_DOWN : VK_UP), false}});
+        AfterFrames(4, [] {
+            if (FocusedLightboxBox()) SendKeys({{VK_RETURN, true}, {VK_RETURN, false}});
+        });
+    };
+    AfterFrames(2, [step] { (*step)(); });
+}
+
+// A row (or the box's text) into a real new tab, the way the Ctrl+T bar's Enter does it.
+static void LbOpenInNewTab(const std::wstring& url) {
+    t_newTabMode = false;
+    g_arcEnterSubmits = false;
+    SendKeys({{VK_ESCAPE, true}, {VK_ESCAPE, false}});
+    OpenTextInNewTab(url);
+}
+
+// This tab: the address goes in Dia's box, then Enter once Dia has taken it in.
+static void LbOpenHere(const muxc::RichEditBox& box, const std::wstring& url) {
+    box.Document().SetText(winrt::Microsoft::UI::Text::TextSetOptions::None, url);
+    AfterFrames(6, [] {
+        if (FocusedLightboxBox()) SendKeys({{VK_RETURN, true}, {VK_RETURN, false}});
+    });
+}
+
+static void LightboxActivate(int i) {
+    auto box = t_lbBox.get();
+    if (!box) return;
+    // Enter before the rows for what's typed came in, or with no row selected (the address as it is): what's
+    // typed goes to Dia as it is.
+    std::wstring typed = TypedPart(box), pill = InSiteMode() ? L"" : PillLabel();
+    if (t_lbChat) {  // chat mode: whatever is typed goes to Dia's chat
+        if (std::none_of(typed.begin(), typed.end(), [](wchar_t c) { return !iswspace(c); })) return;
+        Log("lightbox: asking Dia (chat mode)");
+        ChatModeSet(false, false);
+        return ChatHere(box);
+    }
+    bool stale = i < 0 || i >= (int)t_lbItems.size() || typed != t_lbFor || pill != t_lbPill || t_lbSite.keyword != t_lbForSite;
+    if (InSiteMode()) {
+        std::wstring url = stale ? Suggest_SiteSearchFor(t_lbSite, typed) : t_lbItems[i].url;
+        if (url.empty()) return;
+        Log("lightbox: searching %ls (%s)", t_lbSite.name.c_str(), InNewTabMode() ? "new tab" : "this tab");
+        SiteModeExit(false);
+        if (InNewTabMode()) return LbOpenInNewTab(url);
+        return LbOpenHere(box, url);
+    }
+    if (!pill.empty()) {
+        // Dia's site search pill. In this tab Dia's own Enter searches that site; a new tab gets the address.
+        if (!InNewTabMode()) return SendKeys({{VK_RETURN, true}, {VK_RETURN, false}});
+        if (typed.empty()) return;  // nothing to search for yet
+        std::wstring url = stale ? Suggest_SiteSearchUrl(pill, typed) : t_lbItems[0].url;
+        if (!url.empty()) return LbOpenInNewTab(url);
+    }
+    if (stale) {
+        Log("lightbox: %s, Dia takes what's in the box", i < 0 ? "no row selected" : "Enter before the rows were ready");
+        if (InNewTabMode()) SubmitInNewTab();
+        else SendKeys({{VK_RETURN, true}, {VK_RETURN, false}});
+        return;
+    }
+    if (t_lbItems[i].kind == SuggestKind::Chat) {
+        Log("lightbox: asking Dia");
+        return ChatHere(box);
+    }
+    std::wstring url = t_lbItems[i].url;
+    Log("lightbox: opening row %d (%s)", i, InNewTabMode() ? "new tab" : "this tab");
+    if (InNewTabMode()) return LbOpenInNewTab(url);
+    LbOpenHere(box, url);
+}
+
+// ---- Darken the page behind the centered address box: one see-through black layer in the window-wide
+// panel that holds Dia's popover layer, right under that layer (inside the popover's own canvas it doesn't
+// draw). Clicks go through it, so a click on the page still closes the box as Dia does.
+static thread_local std::vector<winrt::weak_ref<muxc::Border>> t_dims;
+
+static double DimAmount() {
+    try {
+        return (std::clamp)(std::stod(Engine_TweakValue(L"floatingBarDarkness")), 0.0, 90.0) / 100.0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+static void SetCommandBarDim(const mux::FrameworkElement& layout, bool show) {
+    mux::DependencyObject popRoot = layout;
+    while (popRoot) {
+        auto fe = popRoot.try_as<mux::FrameworkElement>();
+        if (fe && fe.Name() == L"DynamicPopoverRoot") break;
+        popRoot = muxm::VisualTreeHelper::GetParent(popRoot);
+    }
+    auto holder = popRoot ? muxm::VisualTreeHelper::GetParent(popRoot).try_as<muxc::Panel>() : nullptr;
+    if (!holder) return;
+    muxc::Border dim{nullptr};
+    for (auto const& c : holder.Children())
+        if (auto b = c.try_as<muxc::Border>(); b && b.Name() == L"diatweaksCommandBarDim") dim = b;
+    double amount = show ? DimAmount() : 0;
+    if (amount <= 0) {
+        if (dim) dim.Visibility(mux::Visibility::Collapsed);
+        return;
+    }
+    if (!dim) {
+        dim = muxc::Border();
+        dim.Name(L"diatweaksCommandBarDim");
+        dim.IsHitTestVisible(false);
+        if (auto g = holder.try_as<muxc::Grid>()) {
+            muxc::Grid::SetRowSpan(dim, (std::max)(1, (int)g.RowDefinitions().Size()));
+            muxc::Grid::SetColumnSpan(dim, (std::max)(1, (int)g.ColumnDefinitions().Size()));
+        }
+        uint32_t at = 0;
+        holder.Children().IndexOf(popRoot.as<mux::UIElement>(), at);
+        holder.Children().InsertAt(at, dim);  // just under the popover layer
+        muxc::Canvas::SetZIndex(dim, muxc::Canvas::GetZIndex(popRoot.as<mux::UIElement>()));
+        t_dims.push_back(winrt::make_weak(dim));
+        Log("command bar: darkening layer in place (in a %ls)", std::wstring(winrt::get_class_name(holder)).c_str());
+    }
+    if (!holder.try_as<muxc::Grid>()) {  // (a Canvas or other panel doesn't stretch it: sized to the panel)
+        auto hf = holder.as<mux::FrameworkElement>();
+        if (std::abs(dim.Width() - hf.ActualWidth()) > 0.5 || std::isnan(dim.Width())) dim.Width(hf.ActualWidth());
+        if (std::abs(dim.Height() - hf.ActualHeight()) > 0.5 || std::isnan(dim.Height())) dim.Height(hf.ActualHeight());
+    }
+    auto color = Rgba(0, 0, 0, (uint8_t)std::lround(amount * 255));
+    auto cur = dim.Background().try_as<muxm::SolidColorBrush>();
+    if (!cur || cur.Color() != color) dim.Background(muxm::SolidColorBrush(color));
+    if (dim.Visibility() != mux::Visibility::Visible) dim.Visibility(mux::Visibility::Visible);
+}
+
+// Each tick: a darkening layer whose box has closed (or whose setting went to 0) goes away.
+static void UpdateCommandBarDims() {
+    std::erase_if(t_dims, [](auto& w) { return !w.get(); });
+    if (t_dims.empty()) return;
+    bool any = false;
+    for (auto h : FindNodes(L"PopoverLayoutRoot"))
+        if (auto l = Obj<mux::FrameworkElement>(h); l && l.Visibility() == mux::Visibility::Visible && CommandBarIn(l)) any = true;
+    if (any && DimAmount() > 0) return;
+    for (auto& w : t_dims)
+        if (auto d = w.get(); d && d.Visibility() != mux::Visibility::Collapsed) d.Visibility(mux::Visibility::Collapsed);
+}
+
 static LRESULT CALLBACK ArcMsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     try {
         if (msg == WM_ARC_CTRL_T) {
@@ -9097,6 +10329,22 @@ static LRESULT CALLBACK ArcMsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             // The hook went by a flag up to a tick old: focus left the box since, so give the Enter back.
             if (t_newTabMode && FocusedQueryBox()) SubmitInNewTab();
             else g_arcEnterSubmits = false, SendKeys({{VK_RETURN, true}, {VK_RETURN, false}});
+        } else if (msg == WM_LB_MOVE) {  // (lp: the key taken, given back if our list has gone since)
+            if (LightboxActive()) LightboxMove(wp ? 1 : -1);
+            else SendKeys({{(WORD)lp, true}, {(WORD)lp, false}});
+            LbSyncFlags();
+        } else if (msg == WM_LB_ENTER) {
+            if (LightboxActive()) LightboxActivate(t_lbSel);
+            else if (t_newTabMode && FocusedQueryBox()) SubmitInNewTab();
+            else SendKeys({{VK_RETURN, true}, {VK_RETURN, false}});
+            LbSyncFlags();
+        } else if (msg == WM_LB_SITE) {
+            if (wp) SiteModeEnter();
+            else if (t_lbChat) ChatModeSet(false);
+            else SiteModeExit();
+        } else if (msg == WM_LB_CHAT) {
+            if (t_lbBox.get() && FocusedLightboxBox() == t_lbBox.get()) ChatModeSet(!t_lbChat);
+            else SendKeys({{VK_TAB, true}, {VK_TAB, false}});
         }
     } catch (...) {
     }
@@ -9112,11 +10360,48 @@ static bool DiaIsForeground() {
 // Low-level keyboard hook, on a thread of its own (see llhook.h): it must not touch XAML or the UI
 // thread's state, only the atomics above. Set only while Floating New Tab is on; acts only while Dia is
 // the active app.
+static std::atomic<bool> g_floatCtrlT{false};  // Floating new tab bar is on: Ctrl+T opens it
+static bool ShortcutClaims(DWORD vk);           // (the Shortcuts patch has this key: its hook decides)
+
 static LRESULT CALLBACK ArcKeyHook(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION && (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN)) {
         auto* k = reinterpret_cast<KBDLLHOOKSTRUCT*>(lp);
+        bool injected = k->flags & LLKHF_INJECTED;
+        // Arc-style address box: its list's keys (only real presses: the keys we send on go to Dia).
+        if (!injected && g_lbFocused && DiaIsForeground()) {
+            bool ctrl = GetAsyncKeyState(VK_CONTROL) & 0x8000, alt = GetAsyncKeyState(VK_MENU) & 0x8000,
+                 shift = GetAsyncKeyState(VK_SHIFT) & 0x8000;
+            DWORD vk = k->vkCode;
+            if (!ctrl && !alt) {
+                // Site search mode: a shortcut ("yt", or "youtube" for youtube.com) and Tab, or the whole
+                // shortcut and Space, go into it; Backspace in the empty box and Esc come out of it.
+                if (!shift && !g_lbInSite && !g_lbChat && g_lbShortcut && g_lbActive && g_lbTypedIsFor &&
+                    (vk == VK_TAB || (vk == VK_SPACE && g_lbShortcutExact))) {
+                    PostMessageW(g_arcMsgWnd, WM_LB_SITE, 1, 0);
+                    return 1;
+                }
+                if ((g_lbInSite || g_lbChat) && (vk == VK_ESCAPE || (vk == VK_BACK && g_lbBoxEmpty))) {
+                    PostMessageW(g_arcMsgWnd, WM_LB_SITE, 0, 0);
+                    return 1;
+                }
+                // Tab (either way): search <-> chat.
+                if (vk == VK_TAB) {
+                    PostMessageW(g_arcMsgWnd, WM_LB_CHAT, 0, 0);
+                    return 1;
+                }
+                if (g_lbActive && (vk == VK_DOWN || vk == VK_UP)) {
+                    PostMessageW(g_arcMsgWnd, WM_LB_MOVE, vk == VK_UP ? 0 : 1, vk);
+                    return 1;
+                }
+                if (g_lbActive && vk == VK_RETURN && !shift) {
+                    PostMessageW(g_arcMsgWnd, WM_LB_ENTER, 0, 0);
+                    return 1;
+                }
+            }
+        }
         // (Our own Ctrl+L / Alt+Enter never match below, so they can't loop.)
-        if ((k->vkCode == 'T' || k->vkCode == VK_RETURN) && DiaIsForeground()) {
+        if (((k->vkCode == 'T' && g_floatCtrlT && !(!injected && ShortcutClaims('T'))) || k->vkCode == VK_RETURN) &&
+            DiaIsForeground()) {
             bool ctrl = GetAsyncKeyState(VK_CONTROL) & 0x8000, alt = GetAsyncKeyState(VK_MENU) & 0x8000,
                  shift = GetAsyncKeyState(VK_SHIFT) & 0x8000;
             if (k->vkCode == 'T' && ctrl && !alt && !shift && g_arcPassCtrlT.exchange(false)) {
@@ -9273,6 +10558,429 @@ static void SetSpaceKeys(bool spaces, bool undo) {
         mouse = undo;
         Log("space keys: hook on (spaces %d, undo close %d)", spaces, undo);
     }
+}
+
+// ---------------------------------------------------------------- Shortcuts: your own keys
+// Ported from the old custom build (custom-tweaks: ui_settings.cpp). Your keys for Dia's main shortcuts:
+// a keyboard hook (its own thread, running only while you have changed one) turns your keys into Dia's,
+// and stops Dia's own keys for a shortcut you moved or switched off. Stored in tweaks.conf as
+// `value: newTab=Ctrl+Shift+K|address=Off` under [shortcuts]; only changed ones are listed.
+struct KeyCombo {
+    UINT vk = 0;
+    bool ctrl = false, alt = false, shift = false;
+    bool off = false;  // switched off: no keys
+    bool operator==(const KeyCombo& o) const {
+        return vk == o.vk && ctrl == o.ctrl && alt == o.alt && shift == o.shift && off == o.off;
+    }
+};
+struct Remap {
+    KeyCombo from, to;  // your keys -> Dia's
+};
+struct ShortcutDef {
+    const wchar_t* id;
+    const wchar_t* title;
+    const wchar_t* keys;  // Dia's own
+};
+static const ShortcutDef kShortcuts[] = {
+    {L"newTab", L"New tab", L"Ctrl+T"},
+    {L"closeTab", L"Close tab", L"Ctrl+W"},
+    {L"reopenTab", L"Reopen closed tab", L"Ctrl+Shift+T"},
+    {L"newWindow", L"New window", L"Ctrl+N"},
+    {L"address", L"Address bar", L"Ctrl+L"},
+    {L"reload", L"Reload", L"Ctrl+R"},
+    {L"back", L"Back", L"Alt+Left"},
+    {L"forward", L"Forward", L"Alt+Right"},
+    {L"nextTab", L"Next tab", L"Ctrl+Tab"},
+    {L"prevTab", L"Previous tab", L"Ctrl+Shift+Tab"},
+    {L"find", L"Find on page", L"Ctrl+F"},
+    {L"bookmark", L"Bookmark page", L"Ctrl+D"},
+    {L"downloads", L"Downloads", L"Ctrl+J"},
+};
+
+static std::mutex g_keysMx;
+static std::vector<Remap> g_remaps;
+static std::vector<KeyCombo> g_blocked;  // Dia's keys for shortcuts you moved or switched off
+static std::wstring g_remapSource = L"\x1";
+static std::atomic<bool> g_shortcutsOn{false};
+static std::atomic<int> g_physMods{0};         // held modifiers, from real key events (see ShortcutKeysHook)
+static std::atomic<bool> g_capturing{false};   // the Patches page is waiting for keys: the hook keeps out
+static const UINT WM_SHORTCUT = WM_APP + 0x3c1;
+static HWND g_shortcutWnd = nullptr;
+
+static std::wstring VkName(UINT vk) {
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return std::wstring(1, (wchar_t)vk);
+    if (vk >= VK_F1 && vk <= VK_F24) return L"F" + std::to_wstring(vk - VK_F1 + 1);
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return L"Num" + std::to_wstring(vk - VK_NUMPAD0);
+    static const std::pair<UINT, const wchar_t*> names[] = {
+        {VK_TAB, L"Tab"},       {VK_RETURN, L"Enter"},    {VK_SPACE, L"Space"},   {VK_LEFT, L"Left"},
+        {VK_RIGHT, L"Right"},   {VK_UP, L"Up"},           {VK_DOWN, L"Down"},     {VK_PRIOR, L"PageUp"},
+        {VK_NEXT, L"PageDown"}, {VK_HOME, L"Home"},       {VK_END, L"End"},       {VK_INSERT, L"Insert"},
+        {VK_DELETE, L"Delete"}, {VK_OEM_PLUS, L"="},      {VK_OEM_MINUS, L"-"},   {VK_OEM_COMMA, L","},
+        {VK_OEM_PERIOD, L"."},  {VK_OEM_1, L";"},         {VK_OEM_2, L"/"},       {VK_OEM_3, L"`"},
+        {VK_OEM_4, L"["},       {VK_OEM_5, L"\\"},        {VK_OEM_6, L"]"},       {VK_OEM_7, L"'"},
+        {VK_MULTIPLY, L"Num*"}, {VK_ADD, L"Num+"},        {VK_SUBTRACT, L"Num-"}, {VK_DIVIDE, L"Num/"}};
+    for (auto& [v, n] : names)
+        if (v == vk) return n;
+    wchar_t buf[16];
+    swprintf(buf, 16, L"0x%02X", vk);
+    return buf;
+}
+
+static std::wstring ComboText(const KeyCombo& c) {
+    if (c.off) return L"Off";
+    std::wstring s;
+    if (c.ctrl) s += L"Ctrl+";
+    if (c.alt) s += L"Alt+";
+    if (c.shift) s += L"Shift+";
+    return s + VkName(c.vk);
+}
+
+static bool ParseCombo(const std::wstring& text, KeyCombo& out) {
+    out = {};
+    if (text == L"Off") return out.off = true, true;
+    std::wstring rest = text;
+    for (;;) {
+        if (rest.rfind(L"Ctrl+", 0) == 0) out.ctrl = true, rest.erase(0, 5);
+        else if (rest.rfind(L"Alt+", 0) == 0) out.alt = true, rest.erase(0, 4);
+        else if (rest.rfind(L"Shift+", 0) == 0) out.shift = true, rest.erase(0, 6);
+        else break;
+    }
+    if (rest.rfind(L"0x", 0) == 0) {
+        out.vk = (UINT)wcstoul(rest.c_str() + 2, nullptr, 16);
+        return out.vk > 0 && out.vk < 256;
+    }
+    for (UINT v = 1; v < 256; v++)
+        if (!IsModifierKey(v) && VkName(v) == rest) return out.vk = v, true;
+    return false;
+}
+
+// Your changed shortcuts: id -> keys text ("Off" when switched off).
+static std::map<std::wstring, std::wstring> ShortcutChanges() {
+    std::map<std::wstring, std::wstring> m;
+    std::wstring v = Engine_TweakValue(L"shortcuts");
+    size_t start = 0;
+    while (start <= v.size()) {
+        size_t bar = v.find(L'|', start);
+        std::wstring item = v.substr(start, bar == std::wstring::npos ? std::wstring::npos : bar - start);
+        if (auto eq = item.find(L'='); eq != std::wstring::npos && eq > 0) m[item.substr(0, eq)] = item.substr(eq + 1);
+        if (bar == std::wstring::npos) break;
+        start = bar + 1;
+    }
+    return m;
+}
+
+// keys empty: back to Dia's own.
+static void SaveShortcut(const std::wstring& id, const std::wstring& keys) {
+    auto m = ShortcutChanges();
+    if (keys.empty()) m.erase(id);
+    else m[id] = keys;
+    std::wstring value;
+    for (auto& d : kShortcuts)
+        if (auto it = m.find(d.id); it != m.end()) value += (value.empty() ? L"" : L"|") + std::wstring(d.id) + L"=" + it->second;
+    Engine_SetTweak(L"shortcuts", true, &value);
+}
+
+// Rebuilds what the keyboard hook uses whenever the setting changes. True when there's anything to do.
+static bool RefreshRemaps() {
+    bool on = Engine_TweakOn(L"shortcuts");
+    std::wstring source = on ? Engine_TweakValue(L"shortcuts") : L"";
+    std::lock_guard<std::mutex> lk(g_keysMx);
+    if (source != g_remapSource) {
+        g_remapSource = source;
+        g_remaps.clear();
+        g_blocked.clear();
+        if (on) {
+            auto m = ShortcutChanges();
+            for (auto& d : kShortcuts) {
+                auto it = m.find(d.id);
+                KeyCombo dia, mine;
+                if (it == m.end() || !ParseCombo(d.keys, dia) || !ParseCombo(it->second, mine) || mine == dia) continue;
+                g_blocked.push_back(dia);
+                if (!mine.off) g_remaps.push_back({mine, dia});
+            }
+            Log("shortcuts: %d of your keys, %d of Dia's stopped", (int)g_remaps.size(), (int)g_blocked.size());
+        }
+    }
+    return !g_remaps.empty() || !g_blocked.empty();
+}
+
+// From a hook: is this one of your keys (-> *to) or one of Dia's that you moved (-> blocked)?
+static bool MatchRemap(const KeyCombo& pressed, KeyCombo* to, bool* blocked) {
+    std::lock_guard<std::mutex> lk(g_keysMx);
+    for (auto& r : g_remaps)
+        if (r.from == pressed) return *to = r.to, *blocked = false, true;
+    for (auto& b : g_blocked)
+        if (b == pressed) return *blocked = true, true;
+    return false;
+}
+
+static KeyCombo PhysicalCombo(DWORD vk) {
+    KeyCombo c;
+    c.vk = vk;
+    int mods = g_physMods;
+    c.ctrl = mods & 3;
+    c.alt = mods & 12;
+    c.shift = mods & 48;
+    return c;
+}
+
+// The Shortcuts patch has this key, with the modifiers held now (Floating new tab's hook leaves it alone).
+static bool ShortcutClaims(DWORD vk) {
+    if (!g_shortcutsOn || g_capturing) return false;
+    KeyCombo to;
+    bool blocked = false;
+    return MatchRemap(PhysicalCombo(vk), &to, &blocked);
+}
+
+// Presses Dia's keys for a shortcut: lets go of held modifiers it doesn't use, presses the ones it does.
+static void SendCombo(const KeyCombo& t) {
+    std::vector<INPUT> in;
+    auto key = [&](WORD vk, bool down) {
+        INPUT i{};
+        i.type = INPUT_KEYBOARD;
+        i.ki.wVk = vk;
+        if (!down) i.ki.dwFlags |= KEYEVENTF_KEYUP;
+        if (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN || vk == VK_PRIOR || vk == VK_NEXT ||
+            vk == VK_HOME || vk == VK_END || vk == VK_INSERT || vk == VK_DELETE)
+            i.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+        in.push_back(i);
+    };
+    bool hc = GetAsyncKeyState(VK_CONTROL) & 0x8000, ha = GetAsyncKeyState(VK_MENU) & 0x8000,
+         hs = GetAsyncKeyState(VK_SHIFT) & 0x8000;
+    if (hc && !t.ctrl) key(VK_CONTROL, false);
+    if (ha && !t.alt) key(VK_MENU, false);
+    if (hs && !t.shift) key(VK_SHIFT, false);
+    if (t.ctrl && !hc) key(VK_CONTROL, true);
+    if (t.alt && !ha) key(VK_MENU, true);
+    if (t.shift && !hs) key(VK_SHIFT, true);
+    key((WORD)t.vk, true);
+    key((WORD)t.vk, false);
+    if (t.shift && !hs) key(VK_SHIFT, false);
+    if (t.alt && !ha) key(VK_MENU, false);
+    if (t.ctrl && !hc) key(VK_CONTROL, false);
+    SendInput((UINT)in.size(), in.data(), sizeof(INPUT));
+}
+
+static WPARAM PackCombo(const KeyCombo& c) {
+    return c.vk | (c.ctrl ? 0x10000 : 0) | (c.alt ? 0x20000 : 0) | (c.shift ? 0x40000 : 0);
+}
+static KeyCombo UnpackCombo(WPARAM w) {
+    KeyCombo c;
+    c.vk = (UINT)(w & 0xffff);
+    c.ctrl = w & 0x10000;
+    c.alt = w & 0x20000;
+    c.shift = w & 0x40000;
+    return c;
+}
+
+static int ModBit(DWORD vk) {
+    switch (vk) {
+    case VK_LCONTROL: return 1;
+    case VK_RCONTROL: return 2;
+    case VK_LMENU: return 4;
+    case VK_RMENU: return 8;
+    case VK_LSHIFT: return 16;
+    case VK_RSHIFT: return 32;
+    }
+    return 0;
+}
+
+// Low-level keyboard hook on its own thread (llhook.h): no XAML here, only the state above.
+static LRESULT CALLBACK ShortcutKeysHook(int code, WPARAM wp, LPARAM lp) {
+    if (code != HC_ACTION) return CallNextHookEx(nullptr, code, wp, lp);
+    auto* k = reinterpret_cast<KBDLLHOOKSTRUCT*>(lp);
+    bool injected = k->flags & LLKHF_INJECTED;
+    bool down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
+    // Modifiers you're physically holding, from real key events only: a shortcut lets go of held modifiers
+    // its target doesn't use (SendCombo), so Windows' own state can say "up" while you still hold them.
+    if (int bit = ModBit(k->vkCode); bit && !injected) {
+        if (down) g_physMods |= bit;
+        else g_physMods &= ~bit;
+    }
+    if (!down || injected || IsModifierKey(k->vkCode) || g_capturing || !DiaIsForeground())
+        return CallNextHookEx(nullptr, code, wp, lp);
+    KeyCombo to;
+    bool blocked = false;
+    if (MatchRemap(PhysicalCombo(k->vkCode), &to, &blocked)) {
+        if (!blocked) PostMessageW(g_shortcutWnd, WM_SHORTCUT, PackCombo(to), 0);
+        return 1;
+    }
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+
+static void StartNewTabMode();
+static LRESULT CALLBACK ShortcutMsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    try {
+        if (msg == WM_SHORTCUT) {
+            KeyCombo c = UnpackCombo(wp);
+            // Your key for New tab gets the floating bar, as Dia's Ctrl+T does with Floating new tab bar on.
+            if (c.vk == 'T' && c.ctrl && !c.alt && !c.shift && Engine_TweakOn(L"floatingNewTab")) StartNewTabMode();
+            else SendCombo(c);
+        }
+    } catch (...) {
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static LowLevelHookThread g_shortcutHooks;
+
+// The hook while you've changed a shortcut (and the patch is on); none otherwise.
+static void UpdateShortcutKeys() {
+    bool on = Engine_TweakOn(L"shortcuts") && RefreshRemaps();
+    g_shortcutsOn = on;
+    static DWORD owner = 0;
+    if (!owner) {
+        if (!on) return;
+        owner = GetCurrentThreadId();
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = ShortcutMsgProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"DiaTweaksShortcutKeys";
+        RegisterClassW(&wc);
+        g_shortcutWnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+    }
+    if (GetCurrentThreadId() != owner) return;
+    static bool failed = false;
+    if (!on) failed = false;
+    if (on == g_shortcutHooks.Running() || (on && failed)) return;
+    if (!on) {
+        g_shortcutHooks.Stop();
+        g_physMods = 0;
+        Log("shortcuts: hook off");
+    } else if (!g_shortcutHooks.Start(nullptr, ShortcutKeysHook)) {
+        failed = true;
+        Log("shortcuts: hook failed %lu", g_shortcutHooks.Error());
+    } else {
+        // Modifiers already held when the hook starts aren't seen going down: start from Windows' state.
+        int mods = 0;
+        if (GetAsyncKeyState(VK_LCONTROL) & 0x8000) mods |= 1;
+        if (GetAsyncKeyState(VK_RCONTROL) & 0x8000) mods |= 2;
+        if (GetAsyncKeyState(VK_LMENU) & 0x8000) mods |= 4;
+        if (GetAsyncKeyState(VK_RMENU) & 0x8000) mods |= 8;
+        if (GetAsyncKeyState(VK_LSHIFT) & 0x8000) mods |= 16;
+        if (GetAsyncKeyState(VK_RSHIFT) & 0x8000) mods |= 32;
+        g_physMods = mods;
+        Log("shortcuts: hook on");
+    }
+}
+
+// One shortcut's row on the Patches page: its name and Dia's keys, a button showing yours (press it, then
+// the new keys), and Reset when it's changed.
+static mux::FrameworkElement ShortcutRow(const ShortcutDef& d) {
+    auto changes = ShortcutChanges();
+    auto it = changes.find(d.id);
+    std::wstring current = it != changes.end() ? it->second : d.keys;
+
+    muxc::Grid row;
+    row.Padding({16, 10, 16, 10});
+    muxc::ColumnDefinition c0, c1, c2;
+    c0.Width({1, mux::GridUnitType::Star});
+    c1.Width(mux::GridLengthHelper::Auto());
+    c2.Width(mux::GridLengthHelper::Auto());
+    row.ColumnDefinitions().Append(c0);
+    row.ColumnDefinitions().Append(c1);
+    row.ColumnDefinitions().Append(c2);
+    muxc::StackPanel text;
+    text.VerticalAlignment(mux::VerticalAlignment::Center);
+    muxc::TextBlock title;
+    title.Text(d.title);
+    muxc::TextBlock sub;
+    sub.Text(std::wstring(L"Dia: ") + d.keys);
+    sub.FontSize(12);
+    sub.Foreground(BrushRes(L"TextFillColorSecondaryBrush", Rgba(0xc5, 0xc5, 0xc5)));
+    text.Children().Append(title);
+    text.Children().Append(sub);
+    row.Children().Append(text);
+
+    muxc::Button reset;
+    reset.Content(box_value(L"Reset"));
+    reset.Margin({0, 0, 8, 0});
+    reset.VerticalAlignment(mux::VerticalAlignment::Center);
+    reset.Visibility(it != changes.end() ? mux::Visibility::Visible : mux::Visibility::Collapsed);
+    muxc::Grid::SetColumn(reset, 1);
+    row.Children().Append(reset);
+
+    muxc::Button keys;
+    keys.MinWidth(130);
+    keys.Content(box_value(current));
+    keys.VerticalAlignment(mux::VerticalAlignment::Center);
+    keys.IsEnabled(!Engine_SafeMode());
+    muxc::Grid::SetColumn(keys, 2);
+    row.Children().Append(keys);
+    mux::Automation::AutomationProperties::SetName(keys, std::wstring(L"Keys for ") + d.title);
+
+    std::wstring id = d.id, dia = d.keys;
+    auto capturing = std::make_shared<bool>(false);
+    auto wkeys = winrt::make_weak(keys);
+    auto wreset = winrt::make_weak(reset);
+    auto show = [wkeys, wreset, dia](const std::wstring& now) {
+        if (auto k = wkeys.get()) k.Content(box_value(now));
+        if (auto r = wreset.get()) r.Visibility(now != dia ? mux::Visibility::Visible : mux::Visibility::Collapsed);
+    };
+    keys.Click([capturing, wkeys](auto&&, auto&&) {
+        *capturing = true;
+        g_capturing = true;
+        if (auto k = wkeys.get()) k.Content(box_value(L"Press keys\x2026 (Esc cancels, Backspace turns off)"));
+    });
+    auto stop = [capturing, id, dia, show](const std::wstring& saved) {
+        *capturing = false;
+        g_capturing = false;
+        auto m = ShortcutChanges();
+        auto it = m.find(id);
+        show(!saved.empty() ? saved : it != m.end() ? it->second : dia);
+    };
+    keys.PreviewKeyDown([capturing, id, dia, stop, wkeys](auto&&, muxi::KeyRoutedEventArgs const& e) {
+        if (!*capturing) return;
+        e.Handled(true);
+        UINT vk = (UINT)e.Key();
+        if (IsModifierKey(vk)) return;  // wait for the key that goes with them
+        if (vk == VK_ESCAPE) return stop(L"");
+        KeyCombo c;
+        if (vk == VK_BACK) {
+            c.off = true;
+        } else {
+            c.vk = vk;
+            c.ctrl = GetKeyState(VK_CONTROL) & 0x8000;
+            c.alt = GetKeyState(VK_MENU) & 0x8000;
+            c.shift = GetKeyState(VK_SHIFT) & 0x8000;
+            // Alone (or with only Shift), the key is taken from typing everywhere in Dia. Fine for F-keys and
+            // punctuation you choose to give up; not for letters, digits or keys you move with.
+            bool typing = (vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9') || (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) ||
+                          vk == VK_SPACE || vk == VK_RETURN || vk == VK_TAB || (vk >= VK_PRIOR && vk <= VK_DOWN) ||
+                          vk == VK_INSERT || vk == VK_DELETE;
+            if (!c.ctrl && !c.alt && typing) {
+                if (auto k = wkeys.get()) k.Content(box_value(L"Letters, digits and Space need Ctrl or Alt (Esc cancels)"));
+                return;
+            }
+        }
+        std::wstring text = ComboText(c);
+        SaveShortcut(id, text == dia ? L"" : text);
+        stop(text);
+    });
+    keys.LostFocus([capturing, stop](auto&&, auto&&) {
+        if (*capturing) stop(L"");
+    });
+    keys.Unloaded([capturing](auto&&, auto&&) {  // the page closed or was rebuilt mid-recording
+        if (*capturing) *capturing = false, g_capturing = false;
+    });
+    reset.Click([id, dia, show](auto&&, auto&&) {
+        SaveShortcut(id, L"");
+        show(dia);
+    });
+    return row;
+}
+
+static mux::FrameworkElement ShortcutsSection() {
+    std::vector<mux::FrameworkElement> rows;
+    for (auto& t : Engine_Tweaks())
+        if (t.key == L"shortcuts") {
+            TweakInfo shown = t;
+            shown.value.clear();  // the encoded keys aren't for editing as text; the rows below are
+            rows.push_back(Row(shown));
+        }
+    if (rows.empty()) return nullptr;
+    for (auto& d : kShortcuts) rows.push_back(ShortcutRow(d));
+    return Section(L"Shortcuts", rows);
 }
 
 // Tab rows on this thread (all of them: other spaces' too, folders' too), counted when the tree changes.
@@ -10562,16 +12270,24 @@ static void AlignSidebarHeader() {
         bool measured = !std::isnan(target) && std::abs(target - rowMid) <= 8;
         int n = muxm::VisualTreeHelper::GetChildrenCount(header);
         for (int i = 0; i < n; i++) {
-            // Dia's buttons in the row, and the space / profile name (HeaderContentHost) between them.
+            // Dia's buttons in the row, the space / profile name (HeaderContentHost), and Centered's
+            // borrowed sidebar toggle container (diatweaksArcWinHeaderLeft).
             auto b = muxm::VisualTreeHelper::GetChild(header, i).try_as<mux::FrameworkElement>();
-            if (!b || !(b.try_as<muxc::Button>() || b.Name() == L"HeaderContentHost") ||
-                std::wstring_view(b.Name()).rfind(L"diatweaks", 0) == 0 ||
+            if (!b) continue;
+            auto nm = std::wstring_view(b.Name());
+            bool arcHeaderToggle = nm == L"diatweaksArcWinHeaderLeft";
+            if (!(b.try_as<muxc::Button>() || nm == L"HeaderContentHost" || arcHeaderToggle) ||
+                (!arcHeaderToggle && nm.rfind(L"diatweaks", 0) == 0) ||
                 b.Visibility() != mux::Visibility::Visible || b.ActualHeight() < 1)
                 continue;
             bool known = std::any_of(t_headerAligned.begin(), t_headerAligned.end(), [&](auto& w) { return w.get() == b; });
             if (!measured && known) continue;
             float now = b.Translation().y;
-            double mid = BoxMid(b) - now + lift;
+            auto measure = b;
+            if (arcHeaderToggle)
+                if (auto btn = FindByName(b, L"SidebarToggleButton"); btn && btn.Visibility() == mux::Visibility::Visible && btn.ActualHeight() >= 1)
+                    measure = btn;
+            double mid = BoxMid(measure) - now + lift;
             double want = std::round(((measured ? target : rowMid) - mid) * 2) / 2;
             if (std::abs(want) > 6) continue;
             if (std::abs(now - want) > 0.25) b.Translation({0, (float)want, 0});
@@ -12336,9 +14052,14 @@ bool Ui_Tick() {
             if (logged < 20) logged++, Log("ui tick error (titleBar)");
         }
         stage = "commandBar";
-        SetArcKeys(Engine_TweakOn(L"floatingNewTab"));
+        g_floatCtrlT = Engine_TweakOn(L"floatingNewTab");
+        SetArcKeys(Engine_TweakOn(L"floatingNewTab") || LightboxWanted());
         if ((Engine_TweakOn(L"floatingNewTab") || ArcWindowsOn()) && !ArcSidebarOn())
             HookCommandBarPopovers();  // (Arc mode hooks them already)
+        UpdateCommandBarDims();
+        if (tick % 3 == 2) LbSyncFlags();
+        stage = "shortcuts";
+        UpdateShortcutKeys();
         stage = "spaceKeys";
         SetSpaceKeys(Engine_TweakOn(L"ctrlSpaces"), Engine_TweakOn(L"undoCloseTab"));
         UpdateUndoClose();
@@ -12370,6 +14091,7 @@ bool Ui_Tick() {
         }
         stage = "downloads";
         UpdateDownloadsPopup();
+        if (tick % 3 == 1) UpdateDownloadsFolderButton();
         if (tick % 5 == 0) {
             stage = "settings";
             ScanForSettings();

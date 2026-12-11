@@ -16,6 +16,8 @@ struct TweakInfo {
     bool enabled = false;
     bool noSwitch = false;  // "switch: none": its drop-down only (an option of another tweak)
     bool restart = false;   // "restart: yes": takes effect when Dia next opens (Settings offers to reopen it)
+    // "range: min,max,step": a number shown as a slider (rangeMax > rangeMin when set).
+    double rangeMin = 0, rangeMax = 0, rangeStep = 1;
 };
 
 // ---- provided by tap.cpp
